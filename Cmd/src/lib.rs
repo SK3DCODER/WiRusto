@@ -1,3 +1,6 @@
+#[cfg(windows)]
+#[path = "../../shared/console_style.rs"]
+mod console_style;
 use std::{
     fs,
     io::{self, BufRead, Write},
@@ -224,7 +227,9 @@ fn user_name() -> io::Result<String> {
 
 fn invoke(ps: bool) -> io::Result<i32> {
     let mut cwd = std::env::current_dir()?;
-    let mut args = std::env::args().skip(1).collect::<Vec<_>>();
+    let mut args = std::env::args()
+        .skip(if rust_mode() { 2 } else { 1 })
+        .collect::<Vec<_>>();
     let mut out = io::stdout();
     if !ps {
         let exe = std::env::current_exe()?;
@@ -284,8 +289,103 @@ fn invoke(ps: bool) -> io::Result<i32> {
         }
     }
 }
+
+#[cfg(windows)]
+fn full_engine(ps: bool) -> io::Result<i32> {
+    use std::{
+        ffi::OsString,
+        os::windows::{ffi::OsStringExt, process::CommandExt},
+        process::Command,
+    };
+    use windows_sys::Win32::System::{
+        Console::*, Environment::GetCommandLineW, SystemInformation::GetSystemDirectoryW,
+    };
+    unsafe extern "system" fn control(event: u32) -> i32 {
+        i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
+    }
+    let mut dir = [0u16; 32768];
+    let n = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
+    if n == 0 || n >= dir.len() {
+        return Err(io::Error::last_os_error());
+    }
+    let dir = PathBuf::from(OsString::from_wide(&dir[..n]));
+    let exe = dir.join(if ps {
+        "WindowsPowerShell/v1.0/powershell.exe"
+    } else {
+        "cmd.exe"
+    });
+    let args = unsafe {
+        let ptr = GetCommandLineW();
+        let len = (0..).find(|i| *ptr.add(*i) == 0).unwrap();
+        std::slice::from_raw_parts(ptr, len)
+    };
+    let mut quoted = false;
+    let tail = args
+        .iter()
+        .position(|&c| {
+            if c == 34 {
+                quoted = !quoted;
+            }
+            !quoted && matches!(c, 9 | 32)
+        })
+        .map(|i| &args[i + 1..])
+        .unwrap_or(&[]);
+    let mut command = Command::new(&exe);
+    command.env("ComSpec", dir.join("cmd.exe"));
+    if !tail.is_empty() {
+        command.raw_arg(OsString::from_wide(tail));
+    }
+    unsafe {
+        SetConsoleCtrlHandler(Some(control), 1);
+    }
+    let mut original = None;
+    if tail.iter().all(|&c| matches!(c, 9 | 32)) {
+        if let Some((foreground, background)) = console_style::load(ps) {
+            unsafe {
+                let output = GetStdHandle(STD_OUTPUT_HANDLE);
+                let mut info: CONSOLE_SCREEN_BUFFER_INFO = std::mem::zeroed();
+                if GetConsoleScreenBufferInfo(output, &mut info) != 0
+                    && SetConsoleTextAttribute(
+                        output,
+                        u16::from(background) * 16 + u16::from(foreground),
+                    ) != 0
+                {
+                    original = Some((output, info.wAttributes));
+                }
+            }
+        }
+    }
+    let status = command.status();
+    if let Some((output, color)) = original {
+        unsafe {
+            SetConsoleTextAttribute(output, color);
+        }
+    }
+    Ok(status?.code().unwrap_or(1))
+}
+
+fn rust_mode() -> bool {
+    std::env::args_os().nth(1).is_some_and(|v| v == "--rust")
+}
+fn execute(ps: bool) -> io::Result<i32> {
+    #[cfg(windows)]
+    {
+        let stem = std::env::current_exe()?
+            .file_stem()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !rust_mode()
+            && !["hostname", "whoami", "where", "tree", "fc", "findstr"]
+                .iter()
+                .any(|name| stem == *name)
+        {
+            return full_engine(ps);
+        }
+    }
+    invoke(ps)
+}
 pub fn run(ps: bool) -> i32 {
-    match invoke(ps) {
+    match execute(ps) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("{err}");

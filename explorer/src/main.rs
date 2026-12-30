@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[path = "../../shared/appearance.rs"]
+mod appearance;
 #[path = "../../shared/caption.rs"]
 mod caption;
 #[path = "../../shared/fonts.rs"]
@@ -32,6 +34,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Проводник")
             .with_decorations(false)
+            .with_transparent(true)
             .with_icon(load_icon())
             .with_inner_size([1020.0, 620.0])
             .with_min_inner_size([640.0, 400.0]),

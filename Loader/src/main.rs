@@ -8,11 +8,13 @@ mod install;
 mod native;
 use eframe::egui::*;
 use std::sync::mpsc;
-const BG: Color32 = Color32::from_rgb(22, 24, 31);
-const CARD: Color32 = Color32::from_rgb(34, 37, 46);
-const DIM: Color32 = Color32::from_rgb(171, 178, 197);
-const ACC: Color32 = Color32::from_rgb(139, 191, 255);
-const WHITE: Color32 = Color32::from_rgb(244, 246, 255);
+#[path = "../../shared/appearance.rs"]
+#[allow(dead_code)]
+mod appearance;
+#[cfg(windows)]
+#[path = "../../shared/console_style.rs"]
+mod console_style;
+mod updates;
 #[cfg(windows)]
 fn layout() -> std::io::Result<install::Layout> {
     use std::io::Error;
@@ -28,7 +30,11 @@ fn layout() -> std::io::Result<install::Layout> {
     })
 }
 #[cfg(windows)]
-fn perform(remove: bool, switch: bool) -> std::io::Result<String> {
+fn perform(
+    remove: bool,
+    switch: bool,
+    release: Option<updates::Release>,
+) -> std::io::Result<String> {
     let _apt = native::Apartment::init()?;
     let paths = layout()?;
     use std::os::windows::fs::OpenOptionsExt;
@@ -41,6 +47,11 @@ fn perform(remove: bool, switch: bool) -> std::io::Result<String> {
         .share_mode(0)
         .custom_flags(0x04000000)
         .open(parent.join(".wirusto-setup.lock"))?;
+    if let Some(release) = release {
+        let data = updates::download(&release)?;
+        paths.update_apps(&release.version, updates::payload(&data)?)?;
+        return Ok(format!("Установлена версия {}", release.version));
+    }
     if remove {
         paths.uninstall()?;
         return Ok("Ярлыки восстановлены. WiRusto удалён.".into());
@@ -58,8 +69,10 @@ fn perform(remove: bool, switch: bool) -> std::io::Result<String> {
     Ok(format!("Готово. Пуск / WiRusto. Заменено ярлыков — {n}."))
 }
 #[cfg(not(windows))]
-fn perform(_: bool, _: bool) -> std::io::Result<String> {
-    Err(std::io::Error::other("Установка доступна в Windows 11 x64"))
+fn perform(_: bool, _: bool, _: Option<updates::Release>) -> std::io::Result<String> {
+    Err(std::io::Error::other(
+        "Установка доступна в Windows 10 и 11 x64",
+    ))
 }
 fn installed() -> bool {
     #[cfg(windows)]
@@ -74,265 +87,296 @@ struct Setup {
     confirm: bool,
     msg: String,
     error: bool,
+    page: usize,
+    style: appearance::Appearance,
+    releases: Vec<updates::Release>,
+    pending: Option<updates::Release>,
+    updates_state: String,
+    fetch: Option<mpsc::Receiver<std::io::Result<Vec<updates::Release>>>>,
     rx: Option<mpsc::Receiver<std::io::Result<String>>>,
 }
-fn label(p: &Painter, at: Pos2, s: &str, size: f32, c: Color32) {
-    p.text(at, Align2::LEFT_CENTER, s, FontId::proportional(size), c);
+fn installed_version() -> Option<String> {
+    #[cfg(windows)]
+    return std::fs::read_to_string(layout().ok()?.root.join("installed")).ok();
+    #[cfg(not(windows))]
+    None
 }
-fn symbol(p: &Painter, c: Pos2, i: usize) {
-    let at = |x, y| c + vec2(x, y);
-    let rect = |x, y, w, h, col| {
-        p.rect_filled(Rect::from_center_size(at(x, y), vec2(w, h)), 2., col);
-    };
-    match i {
-        0 => {
-            rect(-5., -6., 10., 6., Color32::from_rgb(240, 156, 60));
-            rect(0., 1., 22., 15., Color32::from_rgb(255, 200, 82));
-            rect(0., -2., 18., 3., WHITE);
-            rect(0., 4., 22., 10., Color32::from_rgb(255, 208, 89));
+#[cfg(windows)]
+fn terminal_style(ui: &mut Ui, ps: bool) {
+    let name = if ps { "PowerShell" } else { "CMD" };
+    ui.collapsing(name,|ui|{
+        let id=Id::new(("console",ps));
+        let (mut enabled,mut fg,mut bg)=ui.ctx().data_mut(|d|d.get_temp(id).unwrap_or_else(||console_style::load(ps).map_or((false,7,0),|(fg,bg)|(true,fg,bg))));
+        ui.checkbox(&mut enabled,"Свои цвета интерактивной консоли");
+        ui.add_enabled_ui(enabled,|ui|{
+            for (label,value) in [("Текст",&mut fg),("Фон",&mut bg)]{
+                let names=["Чёрный","Синий","Зелёный","Бирюзовый","Красный","Пурпурный","Жёлтый","Серый","Тёмно-серый","Ярко-синий","Ярко-зелёный","Ярко-бирюзовый","Ярко-красный","Ярко-пурпурный","Ярко-жёлтый","Белый"];
+                ComboBox::from_id_salt(label).selected_text(names[usize::from(*value)]).show_ui(ui,|ui|{
+                    for (i,name) in names.iter().enumerate(){ui.selectable_value(value,i as u8,*name);}
+                });
+            }
+        });
+        ui.ctx().data_mut(|d|d.insert_temp(id,(enabled,fg,bg)));
+        if ui.button("Сохранить цвета").clicked(){
+            let status=console_style::save(ps,enabled.then_some((fg,bg))).map(|_|"Применится при новом запуске".to_owned()).unwrap_or_else(|e|e.to_string());
+            ui.ctx().data_mut(|d|d.insert_temp(id.with("status"),status));
         }
-        1 => {
-            rect(0., 0., 22., 18., Color32::from_rgb(56, 111, 184));
-            p.add(Shape::line(
-                vec![
-                    at(-9., 3.),
-                    at(-5., 3.),
-                    at(-2., -5.),
-                    at(2., 5.),
-                    at(5., -1.),
-                    at(9., -1.),
-                ],
-                Stroke::new(1.7_f32, Color32::from_rgb(161, 240, 255)),
+        if let Some(status)=ui.ctx().data_mut(|d|d.get_temp::<String>(id.with("status"))){ui.weak(status);}
+        ui.weak("Шрифт, материал окна и прозрачность задаются в настройках Windows Terminal или свойств консоли.");
+    });
+}
+impl Setup {
+    fn check(&mut self, ctx: &Context) {
+        if self.fetch.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.fetch = Some(rx);
+        self.updates_state = "Проверка версий…".into();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(updates::list());
+            ctx.request_repaint();
+        });
+    }
+    fn operation(&mut self, ctx: &Context, release: Option<updates::Release>) {
+        let (tx, rx) = mpsc::channel();
+        let remove = self.remove;
+        let switch = self.switch;
+        let ctx = ctx.clone();
+        self.error = false;
+        self.msg = "Выполняется…".into();
+        self.rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(perform(remove, switch, release));
+            ctx.request_repaint();
+        });
+    }
+    fn install_page(&mut self, ui: &mut Ui, ctx: &Context) {
+        ui.heading(if self.remove {
+            "Установка WiRusto"
+        } else {
+            "Установить WiRusto"
+        });
+        ui.weak("Windows 10 / 11 · x64");
+        ui.add_space(14.);
+        for (icon, name, desc) in [
+            ('\u{e8b7}', "Проводник", "Вкладки, поиск и предпросмотр"),
+            (
+                '\u{e910}',
+                "Диспетчер задач",
+                "Процессы и производительность",
+            ),
+            ('\u{e908}', "Консоли", "CMD и Windows PowerShell"),
+            (
+                '\u{e91c}',
+                "Инструменты",
+                "Выполнить, Блокнот и панель запуска",
+            ),
+        ] {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
+            fonts::row(ui.painter(), row, icon, name, ui.visuals().text_color());
+            ui.painter().text(
+                row.right_center(),
+                Align2::RIGHT_CENTER,
+                desc,
+                FontId::proportional(12.),
+                ui.visuals().weak_text_color(),
+            );
+            ui.separator();
+        }
+        ui.add_space(12.);
+        if !self.remove {
+            ui.radio_value(&mut self.switch, false, "Установить рядом");
+            ui.radio_value(&mut self.switch, true, "Переключить подходящие ярлыки");
+            ui.weak("Копии оригиналов и изменённых ярлыков хранятся в Backup.");
+            ui.add_space(8.);
+            if ui.button("Установить").clicked() {
+                self.operation(ctx, None);
+            }
+        } else if self.confirm {
+            ui.label("Восстановить ярлыки и удалить приложения WiRusto?");
+            ui.horizontal(|ui| {
+                if ui.button("Отмена").clicked() {
+                    self.confirm = false;
+                }
+                if ui.button("Восстановить и удалить").clicked() {
+                    self.operation(ctx, None);
+                }
+            });
+        } else if ui.button("Удалить…").clicked() {
+            self.confirm = true;
+        }
+    }
+    fn update_page(&mut self, ui: &mut Ui, ctx: &Context) {
+        ui.heading("Обновления");
+        ui.label(format!(
+            "Установлено — {}",
+            installed_version().as_deref().unwrap_or("нет установки")
+        ));
+        if ui
+            .add_enabled(self.fetch.is_none(), Button::new("Проверить обновления"))
+            .clicked()
+        {
+            self.check(ctx);
+        }
+        ui.weak(&self.updates_state);
+        ui.separator();
+        if let Some(release) = self.pending.clone() {
+            ui.label(format!(
+                "Установить версию {}? Закройте приложения WiRusto.",
+                release.version
             ));
-        }
-        2 => {
-            rect(0., 0., 23., 18., Color32::from_rgb(108, 115, 139));
-            rect(0., 0., 21., 16., BG);
-            p.add(Shape::line(
-                vec![at(-7., -4.), at(-3., 0.), at(-7., 4.)],
-                Stroke::new(1.6_f32, WHITE),
-            ));
-            p.line_segment([at(-1., 4.), at(6., 4.)], Stroke::new(1.5_f32, WHITE));
-        }
-        _ => {
-            for (dy, color) in [
-                (8., Color32::from_rgb(130, 114, 249)),
-                (0., Color32::from_rgb(81, 148, 255)),
-                (-8., Color32::from_rgb(107, 218, 255)),
-            ] {
-                p.add(Shape::convex_polygon(
-                    vec![at(-19., dy), at(0., dy - 9.), at(19., dy), at(0., dy + 9.)],
-                    color,
-                    Stroke::NONE,
-                ));
+            ui.horizontal(|ui| {
+                if ui.button("Отказаться").clicked() {
+                    self.pending = None;
+                }
+                if ui.button("Подтвердить").clicked() {
+                    self.operation(ctx, Some(release));
+                    self.pending = None;
+                }
+            });
+        } else {
+            let current = installed_version();
+            for release in &self.releases {
+                ui.horizontal(|ui| {
+                    ui.label(&release.version);
+                    let here = current.as_deref() == Some(release.version.as_str());
+                    if ui
+                        .add_enabled(
+                            self.remove && !here,
+                            Button::new(if here {
+                                "Установлена"
+                            } else {
+                                "Выбрать версию"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.pending = Some(release.clone());
+                    }
+                });
             }
         }
     }
 }
 impl eframe::App for Setup {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if let Some(rx) = &self.fetch {
+            match rx.try_recv() {
+                Ok(Ok(releases)) => {
+                    self.updates_state = format!("Доступно версий • {}", releases.len());
+                    self.releases = releases;
+                    self.fetch = None;
+                }
+                Ok(Err(e)) => {
+                    self.updates_state = e.to_string();
+                    self.fetch = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.fetch = None;
+                    self.updates_state = "Проверка прервана".into();
+                }
+                _ => {}
+            }
+        }
         if let Some(rx) = &self.rx {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(80))
+                    ctx.request_repaint_after(std::time::Duration::from_millis(150))
                 }
-                r => {
+                result => {
                     self.rx = None;
-                    self.remove = installed();
                     self.confirm = false;
+                    self.remove = installed();
                     let result =
-                        r.unwrap_or_else(|_| Err(std::io::Error::other("Операция прервана")));
+                        result.unwrap_or_else(|_| Err(std::io::Error::other("Операция прервана")));
                     self.error = result.is_err();
                     self.msg = result.unwrap_or_else(|e| e.to_string());
                 }
             }
         }
+        self.style.apply(ctx);
+        let visuals = ctx.style().visuals.clone();
+        SidePanel::left("setup-nav")
+            .resizable(false)
+            .exact_width(194.)
+            .frame(
+                Frame::none()
+                    .fill(self.style.surface(visuals.extreme_bg_color))
+                    .inner_margin(16.),
+            )
+            .show(ctx, |ui| {
+                ui.heading("WiRusto");
+                ui.weak(format!("Установщик {}", env!("CARGO_PKG_VERSION")));
+                ui.add_space(20.);
+                for (i, (icon, title)) in [
+                    ('\u{e91c}', "Установка"),
+                    ('\u{e900}', "Оформление"),
+                    ('\u{e72c}', "Обновления"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 36.],
+                            Button::new(fonts::label(&format!("{icon}   {title}")))
+                                .selected(self.page == i),
+                        )
+                        .clicked()
+                    {
+                        self.page = i;
+                    }
+                }
+            });
         CentralPanel::default()
-            .frame(Frame::none().fill(BG))
-            .show(ctx, |ui| self.panel(ui, ctx));
-    }
-}
-impl Setup {
-    fn panel(&mut self, ui: &mut Ui, ctx: &Context) {
-        let p = ui.painter().clone();
-        let busy = self.rx.is_some();
-        if busy {
-            ui.disable();
-        }
-        let w = ui.available_width();
-        let area = |x, y, width, h| Rect::from_min_size(pos2(x, y), vec2(width, h));
-        symbol(&p, pos2(43., 42.), 3);
-        label(&p, pos2(77., 32.), "WiRusto", 23., WHITE);
-        label(&p, pos2(78., 56.), "Набор для Windows 11", 13., DIM);
-        p.text(
-            pos2(w - 25., 42.),
-            Align2::RIGHT_CENTER,
-            "v0.2.0   /   x64",
-            FontId::proportional(12.),
-            DIM,
-        );
-        p.rect_filled(area(24., 84., w - 48., 145.), 10., CARD);
-        for (i, (name, desc)) in [
-            ("Проводник", "Файлы и папки"),
-            ("Диспетчер задач", "Процессы и нагрузка"),
-            ("Командная строка", "CMD и PowerShell"),
-            ("Рабочий стол", "Блокнот, запуск и панель"),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let y = 102. + i as f32 * 36.;
-            symbol(&p, pos2(50., y), i);
-            label(&p, pos2(76., y), name, 14., WHITE);
-            p.text(
-                pos2(w - 40., y),
-                Align2::RIGHT_CENTER,
-                desc,
-                FontId::proportional(12.),
-                DIM,
-            );
-            if i < 3 {
-                p.line_segment(
-                    [pos2(76., y + 18.), pos2(w - 40., y + 18.)],
-                    Stroke::new(1_f32, Color32::from_white_alpha(16)),
-                );
-            }
-        }
-        if !self.remove {
-            let half = (w - 48.) / 2.;
-            p.rect_filled(area(24., 239., w - 48., 38.), 8., CARD);
-            for (i, title) in ["Установить рядом", "Заменить ярлыки"].iter().enumerate()
-            {
-                let r = area(27. + half * i as f32, 242., half - 6., 32.);
-                let res = ui
-                    .interact(r, Id::new(i), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                if res.clicked() {
-                    self.switch = i == 1;
-                    self.msg.clear();
-                }
-                let active = self.switch == (i == 1);
-                if active || res.hovered() {
-                    p.rect_filled(
-                        r,
-                        6.,
-                        if active {
-                            Color32::from_rgb(52, 71, 102)
+            .frame(
+                Frame::none()
+                    .fill(self.style.surface(visuals.panel_fill))
+                    .inner_margin(24.),
+            )
+            .show(ctx, |ui| {
+                if !self.msg.is_empty() {
+                    ui.colored_label(
+                        if self.error {
+                            Color32::LIGHT_RED
                         } else {
-                            Color32::from_white_alpha(10)
+                            self.style.accent()
                         },
+                        &self.msg,
                     );
+                    ui.separator();
                 }
-                p.text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    *title,
-                    FontId::proportional(13.),
-                    if active { ACC } else { WHITE },
-                );
-            }
-        } else {
-            label(
-                &p,
-                pos2(24., 257.),
-                if self.confirm {
-                    "Восстановить ярлыки и удалить WiRusto?"
-                } else {
-                    "Управление установкой"
-                },
-                16.,
-                WHITE,
-            );
-        }
-        let hint=match(self.remove,self.switch){
- (true,_)=>"Перед удалением закройте приложения WiRusto.\nСистемные файлы останутся на месте.",
- (false,true)=>"Переключим стандартные ярлыки в «Пуске» и на рабочем\nстоле. Оригиналы и ярлыки сохраним в Backup.",
- _=>"Добавим папку WiRusto в меню «Пуск» и сохраним копии\nоригинальных EXE. Системные ярлыки не изменятся."
- };
-        ui.put(
-            area(24., 286., w - 48., 48.),
-            Label::new(RichText::new(hint).size(13.).color(DIM))
-                .wrap()
-                .halign(Align::Min),
-        );
-        let line = if busy {
-            "Выполняется…"
-        } else if self.msg.is_empty() {
-            "%LocalAppData%\\Programs\\WiRusto"
-        } else {
-            &self.msg
-        };
-        ui.put(
-            area(24., 338., w - 48., 32.),
-            Label::new(RichText::new(line).size(12.).color(if self.error {
-                Color32::LIGHT_RED
-            } else {
-                ACC
-            }))
-            .truncate()
-            .halign(Align::Min),
-        )
-        .on_hover_text(line);
-        p.line_segment(
-            [pos2(0., 380.), pos2(w, 380.)],
-            Stroke::new(1_f32, Color32::from_white_alpha(22)),
-        );
-        if ui
-            .put(
-                area(24., 397., 106., 34.),
-                Button::new(if self.confirm {
-                    "Отмена"
-                } else {
-                    "Закрыть"
-                })
-                .fill(CARD)
-                .rounding(6.),
-            )
-            .clicked()
-        {
-            if self.confirm {
-                self.confirm = false
-            } else {
-                ctx.send_viewport_cmd(ViewportCommand::Close)
-            }
-        }
-        let title = if busy {
-            "Подождите…"
-        } else if self.confirm {
-            "Да, удалить"
-        } else if self.remove {
-            "Удалить…"
-        } else {
-            "Установить"
-        };
-        if ui
-            .put(
-                area(w - 183., 397., 159., 34.),
-                Button::new(RichText::new(title).size(14.).color(BG))
-                    .fill(if self.confirm {
-                        Color32::LIGHT_RED
-                    } else {
-                        ACC
-                    })
-                    .rounding(6.),
-            )
-            .clicked()
-        {
-            if self.remove && !self.confirm {
-                self.confirm = true;
-            } else {
-                let (tx, rx) = mpsc::channel();
-                self.rx = Some(rx);
-                let (remove, switch) = (self.remove, self.switch);
-                std::thread::spawn(move || {
-                    let _ = tx.send(perform(remove, switch));
-                });
-                ctx.request_repaint();
-            }
-        }
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if self.rx.is_some() {
+                            ui.disable();
+                        }
+                        match self.page {
+                            1 => {
+                                ui.heading("Оформление установщика");
+                                self.style.panel(ui, "setup");
+                                #[cfg(windows)]
+                                {
+                                    ui.separator();
+                                    ui.heading("Консоли");
+                                    terminal_style(ui, false);
+                                    terminal_style(ui, true);
+                                }
+                            }
+                            2 => self.update_page(ui, ctx),
+                            _ => self.install_page(ui, ctx),
+                        }
+                    });
+            });
     }
 }
 fn main() -> eframe::Result<()> {
@@ -345,9 +389,9 @@ fn main() -> eframe::Result<()> {
     });
     let opts = eframe::NativeOptions {
         viewport: viewport
-            .with_inner_size([448., 448.])
-            .with_resizable(false)
-            .with_maximize_button(false),
+            .with_inner_size([850., 590.])
+            .with_min_inner_size([680., 480.])
+            .with_transparent(true),
         centered: true,
         ..Default::default()
     };
@@ -357,10 +401,13 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(Visuals::dark());
-            Ok(Box::new(Setup {
+            let mut app = Setup {
                 remove: installed(),
+                style: appearance::Appearance::load("setup"),
                 ..Default::default()
-            }))
+            };
+            app.check(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }

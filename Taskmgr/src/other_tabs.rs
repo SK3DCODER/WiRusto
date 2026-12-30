@@ -11,6 +11,9 @@ impl TaskManager {
     pub fn settings(&mut self, ui: &mut Ui, p: Palette) {
         let old = (self.rate, self.dark, self.lang);
         ScrollArea::vertical().show(ui, |ui| {
+            if ui.button("Оформление WiRusto…").clicked() {
+                self.appearance_open = true;
+            }
             ui.add_space(10.);
             ui.strong(self.tr("Общие", "General"));
             ui.add_space(6.);

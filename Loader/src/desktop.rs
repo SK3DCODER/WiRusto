@@ -1,7 +1,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+#[path = "../../shared/appearance.rs"]
+#[allow(dead_code)]
+mod appearance;
 #[path = "../../shared/fonts.rs"]
 #[allow(dead_code)]
 mod fonts;
+#[path = "../../shared/launch.rs"]
+mod launch;
 use eframe::egui::*;
 use std::{fs, io, path::PathBuf, process::Command};
 
@@ -13,6 +18,9 @@ enum Mode {
 }
 struct Desktop {
     mode: Mode,
+    appearance: appearance::Appearance,
+    style_open: bool,
+    style_sized: bool,
     path: String,
     text: String,
     status: String,
@@ -60,7 +68,10 @@ fn run(text: &str) -> io::Result<()> {
     if file.is_empty() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    Command::new(file).args(args).spawn().map(drop)
+    Command::new(launch::resolve(file.as_ref()))
+        .args(args)
+        .spawn()
+        .map(drop)
 }
 impl Desktop {
     fn open(&mut self) -> io::Result<()> {
@@ -133,75 +144,127 @@ impl Desktop {
     }
 }
 impl eframe::App for Desktop {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         if self.dirty && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.status = "Сохраните изменения или закройте без сохранения".into();
         }
-        CentralPanel::default().show(ctx, |ui| match self.mode {
-            Mode::Editor => {
-                if self.dirty
-                    && self.status.starts_with("Сохраните изменения")
-                    && ui.button("Закрыть без сохранения").clicked()
-                {
-                    self.dirty = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+        let profile = match self.mode {
+            Mode::Editor => "editor",
+            Mode::Bar => "bar",
+            Mode::Run => "run",
+        };
+        self.appearance.apply(ctx);
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Comma)) {
+            self.style_open = !self.style_open;
+        }
+        if self.mode != Mode::Editor && self.style_open != self.style_sized {
+            self.style_sized = self.style_open;
+            let size = if self.style_open {
+                vec2(510., 515.)
+            } else if self.mode == Mode::Bar {
+                vec2(505., 76.)
+            } else {
+                vec2(450., 218.)
+            };
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        }
+        CentralPanel::default()
+            .frame(
+                Frame::default()
+                    .inner_margin(8.)
+                    .fill(self.appearance.surface(ctx.style().visuals.panel_fill)),
+            )
+            .show(ctx, |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 22.),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        if ui.small_button("⚙").on_hover_text("Оформление").clicked() {
+                            self.style_open = true;
+                        }
+                    },
+                );
+                if self.style_open && self.mode != Mode::Editor {
+                    if ui.button("← Назад").clicked() {
+                        self.style_open = false;
+                    }
+                    ScrollArea::vertical().show(ui, |ui| self.appearance.panel(ui, profile));
+                    return;
                 }
-                self.editor(ui, ctx);
-            }
-            Mode::Run => {
-                ui.heading("Выполнить");
-                ui.label("Имя программы или путь к исполняемому файлу");
-                let r = ui.add(TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY));
-                if self.first {
-                    r.request_focus();
-                    self.first = false;
-                }
-                ui.horizontal(|ui| {
-                    if ui.button("Запустить").clicked()
-                        || r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-                    {
-                        match run(&self.path) {
-                            Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
-                            Err(e) => {
-                                self.status = e.to_string();
-                                r.request_focus();
+                match self.mode {
+                    Mode::Editor => {
+                        if self.dirty
+                            && self.status.starts_with("Сохраните изменения")
+                            && ui.button("Закрыть без сохранения").clicked()
+                        {
+                            self.dirty = false;
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                        self.editor(ui, ctx);
+                    }
+                    Mode::Run => {
+                        ui.heading("Выполнить");
+                        ui.label("Имя программы или путь к исполняемому файлу");
+                        let r = ui
+                            .add(TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY));
+                        if self.first {
+                            r.request_focus();
+                            self.first = false;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Запустить").clicked()
+                                || r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                            {
+                                match run(&self.path) {
+                                    Ok(()) => ctx.send_viewport_cmd(ViewportCommand::Close),
+                                    Err(e) => {
+                                        self.status = e.to_string();
+                                        r.request_focus();
+                                    }
+                                }
                             }
+                            if ui.button("Отмена").clicked()
+                                || ui.input(|i| i.key_pressed(Key::Escape))
+                            {
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                        });
+                        ui.label(&self.status);
+                    }
+                    Mode::Bar => {
+                        ui.horizontal_wrapped(|ui| {
+                            let base = std::env::current_exe().unwrap_or_default();
+                            for (label, name, arg) in [
+                                ("Проводник", "WiRusto Explorer.exe", ""),
+                                ("Задачи", "WiRusto Task Manager.exe", ""),
+                                ("CMD", "WiRusto CMD.exe", ""),
+                                ("PowerShell", "WiRusto PowerShell.exe", ""),
+                                ("Блокнот", "WiRusto Desktop.exe", "--editor"),
+                                ("Выполнить", "WiRusto Desktop.exe", "--run"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    let mut app = Command::new(base.with_file_name(name));
+                                    if !arg.is_empty() {
+                                        app.arg(arg);
+                                    }
+                                    self.status =
+                                        app.spawn().err().map_or(String::new(), |e| e.to_string());
+                                }
+                            }
+                        });
+                        if !self.status.is_empty() {
+                            ui.label(&self.status);
                         }
                     }
-                    if ui.button("Отмена").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
-                    {
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
-                    }
-                });
-                ui.label(&self.status);
-            }
-            Mode::Bar => {
-                ui.horizontal_wrapped(|ui| {
-                    let base = std::env::current_exe().unwrap_or_default();
-                    for (label, name, arg) in [
-                        ("Проводник", "WiRusto Explorer.exe", ""),
-                        ("Задачи", "WiRusto Task Manager.exe", ""),
-                        ("CMD", "WiRusto CMD.exe", ""),
-                        ("PowerShell", "WiRusto PowerShell.exe", ""),
-                        ("Блокнот", "WiRusto Desktop.exe", "--editor"),
-                        ("Выполнить", "WiRusto Desktop.exe", "--run"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            let mut app = Command::new(base.with_file_name(name));
-                            if !arg.is_empty() {
-                                app.arg(arg);
-                            }
-                            self.status =
-                                app.spawn().err().map_or(String::new(), |e| e.to_string());
-                        }
-                    }
-                });
-                if !self.status.is_empty() {
-                    ui.label(&self.status);
                 }
-            }
-        });
+            });
+        if self.style_open && self.mode == Mode::Editor {
+            self.appearance.dialog(ctx, profile, &mut self.style_open);
+        }
     }
 }
 fn main() -> eframe::Result<()> {
@@ -209,10 +272,11 @@ fn main() -> eframe::Result<()> {
     let (mode, title, size) = match args.next().as_deref() {
         Some("--editor") => (Mode::Editor, "WiRusto Блокнот", [672., 485.]),
         Some("--bar") => (Mode::Bar, "Панель WiRusto", [505., 76.]),
-        _ => (Mode::Run, "WiRusto Выполнить", [408., 156.]),
+        _ => (Mode::Run, "WiRusto Выполнить", [450., 218.]),
     };
     let viewport = ViewportBuilder::default()
         .with_inner_size(size)
+        .with_transparent(true)
         .with_resizable(mode == Mode::Editor);
     let viewport = if mode == Mode::Bar {
         viewport.with_always_on_top()
@@ -229,6 +293,13 @@ fn main() -> eframe::Result<()> {
             fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(Visuals::dark());
             Ok(Box::new(Desktop {
+                appearance: appearance::Appearance::load(match mode {
+                    Mode::Editor => "editor",
+                    Mode::Bar => "bar",
+                    Mode::Run => "run",
+                }),
+                style_open: false,
+                style_sized: false,
                 mode,
                 path: args.next().unwrap_or_default(),
                 text: String::new(),

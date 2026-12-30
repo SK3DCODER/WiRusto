@@ -23,6 +23,8 @@ const PAGES: [(char, &str, &str); 8] = [
     ('\u{e900}', "Параметры", "Settings"),
 ];
 pub struct TaskManager {
+    pub appearance_open: bool,
+    pub appearance: crate::appearance::Appearance,
     pub sys: System,
     users: Users,
     net: Networks,
@@ -63,6 +65,8 @@ impl TaskManager {
         fonts::install(&cc.egui_ctx);
         let (rate, dark, lang) = settings::load();
         let mut app = Self {
+            appearance_open: false,
+            appearance: crate::appearance::Appearance::load("taskmgr"),
             sys: System::new(),
             users: Users::new_with_refreshed_list(),
             net: Networks::new_with_refreshed_list(),
@@ -469,14 +473,20 @@ impl TaskManager {
     }
 }
 impl eframe::App for TaskManager {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        let p = Palette::get(self.dark);
+        let mut p = Palette::get(self.dark);
+        p.accent = self.appearance.accent();
         if ctx.style().visuals.widgets.inactive.weak_bg_fill != Color32::TRANSPARENT
             || ctx.style().visuals.panel_fill != p.bg
             || ctx.style().visuals.dark_mode != p.dark
         {
             p.apply(ctx)
         }
+        self.appearance.apply(ctx);
+        let surface = self.appearance;
         let modal = self.run.is_some() || self.confirm.is_some();
         if !modal {
             if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab)) {
@@ -499,13 +509,11 @@ impl eframe::App for TaskManager {
             }
         }
         self.refresh(ctx);
-        ctx.layer_painter(LayerId::background())
-            .rect_filled(ctx.screen_rect(), 0., p.rail);
         let wide = self.expanded && ctx.screen_rect().width() >= 860.;
         TopBottomPanel::top("title")
             .frame(
                 Frame::none()
-                    .fill(p.rail)
+                    .fill(surface.surface(p.rail))
                     .inner_margin(Margin::symmetric(4., 5.)),
             )
             .show(ctx, |ui| {
@@ -517,7 +525,7 @@ impl eframe::App for TaskManager {
         SidePanel::left("sections")
             .exact_width(if wide { 222. } else { 50. })
             .resizable(false)
-            .frame(Frame::none().fill(p.rail).inner_margin(5.))
+            .frame(Frame::none().fill(surface.surface(p.rail)).inner_margin(5.))
             .show(ctx, |ui| {
                 if modal {
                     ui.disable()
@@ -531,7 +539,7 @@ impl eframe::App for TaskManager {
                         nw: 9.,
                         ..Default::default()
                     })
-                    .fill(p.bg)
+                    .fill(surface.surface(p.bg))
                     .inner_margin(Margin::symmetric(13., 5.)),
             )
             .show(ctx, |ui| {
@@ -556,6 +564,10 @@ impl eframe::App for TaskManager {
                 });
             });
         self.dialogs(ctx);
+        if self.appearance_open {
+            self.appearance
+                .dialog(ctx, "taskmgr", &mut self.appearance_open);
+        }
         crate::caption::resize(ctx);
     }
 }

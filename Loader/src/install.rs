@@ -109,6 +109,55 @@ impl Layout {
         }
         result
     }
+    /// Validate everything before touching the installed EXEs. Preserve shortcuts and originals.
+    pub fn update_apps(&self, version: &str, payload: [&[u8]; 5]) -> io::Result<()> {
+        if fs::read(self.root.join("wirusto.owner"))? != b"WiRusto 0.2"
+            || !self.root.join("installed").is_file()
+        {
+            return Err(io::Error::other("Сначала установите WiRusto"));
+        }
+        let stage = self.root.join(".update");
+        fs::create_dir(&stage)?;
+        let mut exchanged = 0;
+        let result = (|| {
+            for (i, bytes) in payload.into_iter().enumerate() {
+                let file = stage.join(FILES[i]);
+                write_new(
+                    &file,
+                    flate2::read::GzDecoder::new(bytes).take(16 * 1024 * 1024 + 1),
+                )?;
+                let mut exe = fs::File::open(file)?;
+                let mut magic = [0; 2];
+                exe.read_exact(&mut magic)?;
+                if magic != *b"MZ" || exe.metadata()?.len() > 16 * 1024 * 1024 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            for (i, name) in FILES.iter().enumerate() {
+                let current = self.root.join(name);
+                let backup = stage.join(format!("{i}.previous"));
+                fs::rename(&current, &backup)?;
+                exchanged += 1;
+                fs::rename(stage.join(name), current)?;
+            }
+            replace(&self.root.join("installed"), version.as_bytes())
+        })();
+        if result.is_err() {
+            for (i, name) in FILES.iter().enumerate().take(exchanged).rev() {
+                if let Err(e) =
+                    fs::rename(stage.join(format!("{i}.previous")), self.root.join(name))
+                {
+                    return Err(io::Error::other(format!(
+                        "Резервные файлы сохранены в {}. {e}",
+                        stage.display()
+                    )));
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(stage);
+        result
+    }
+
     fn populate(&self, switch: bool, payload: [&[u8]; 5]) -> io::Result<usize> {
         write_new(
             &self.root.join("fluent-LICENSE.txt"),
@@ -164,7 +213,10 @@ impl Layout {
                 count += 1;
             }
         }
-        write_new(&self.root.join("installed"), b"0.2.0".as_slice())?;
+        write_new(
+            &self.root.join("installed"),
+            env!("CARGO_PKG_VERSION").as_bytes(),
+        )?;
         Ok(count)
     }
     pub fn uninstall(&self) -> io::Result<()> {
@@ -265,6 +317,36 @@ mod tests {
         }
         fs::remove_dir_all(base).unwrap()
     }
+    #[test]
+    fn update_and_rollback_leave_originals_and_links_intact() {
+        exercise("update", |layout, initial, link| {
+            layout.install(true, [initial; 5]).unwrap();
+            let before = fs::read(&link).unwrap();
+            let package = |bytes: &[u8]| {
+                let mut zip = GzEncoder::new(Vec::new(), Compression::fast());
+                zip.write_all(bytes).unwrap();
+                zip.finish().unwrap()
+            };
+            let invalid = package(b"wrong");
+            let new = package(b"MZnew");
+            assert!(layout
+                .update_apps("0.2.1", [&new, &new, &invalid, &new, &new])
+                .is_err());
+            assert_eq!(fs::read(layout.root.join(FILES[0])).unwrap(), b"app");
+            layout.update_apps("0.2.1", [&new; 5]).unwrap();
+            let previous = package(b"MZold");
+            layout.update_apps("0.2.0", [&previous; 5]).unwrap();
+            assert_eq!(fs::read(layout.root.join("installed")).unwrap(), b"0.2.0");
+            assert_eq!(fs::read(layout.root.join(FILES[4])).unwrap(), b"MZold");
+            assert_eq!(fs::read(&link).unwrap(), before);
+            assert_eq!(
+                fs::read(layout.backup().join(ORIGINAL[0])).unwrap(),
+                b"original"
+            );
+            layout.uninstall().unwrap();
+        });
+    }
+
     #[test]
     fn alongside() {
         exercise("side", |l, data, link| {

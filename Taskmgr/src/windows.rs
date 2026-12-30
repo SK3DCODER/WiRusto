@@ -1,4 +1,6 @@
 //! Windows Shell, Service Control Manager and startup controls.
+#[path = "../../shared/launch.rs"]
+mod launch;
 use crate::model::{Service, Startup};
 use std::{
     collections::HashSet,
@@ -174,7 +176,8 @@ pub fn run(value: &str) -> io::Result<()> {
         value.split_once(' ').unwrap_or((value, ""))
     };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
-    let file = wide(file);
+    let resolved = launch::resolve(file.as_ref());
+    let file: Vec<u16> = resolved.as_os_str().encode_wide().chain([0]).collect();
     let args = wide(args.trim());
     let status = unsafe {
         ShellExecuteW(

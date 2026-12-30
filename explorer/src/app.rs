@@ -115,6 +115,8 @@ pub struct Explorer {
     renaming: Option<PathBuf>,
     rename_buf: String,
     focus_name: bool,
+    appearance: crate::appearance::Appearance,
+    appearance_open: bool,
     deleting: Option<(Vec<PathBuf>, bool)>,
     removing: Option<std::thread::JoinHandle<Vec<String>>>,
     error: String,
@@ -122,14 +124,35 @@ pub struct Explorer {
 impl Explorer {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
-        let start = std::env::args_os()
-            .nth(1)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute() && p.is_dir())
+        let settings = settings::load();
+        let mut args = std::env::args_os().skip(1);
+        let mut target = args.next().map(PathBuf::from);
+        let mut select = None;
+        if let Some(path) = target.as_ref() {
+            if let Some(suffix) = path.to_str().and_then(|s| s.strip_prefix("/select,")) {
+                let file = if suffix.is_empty() {
+                    args.next().map(PathBuf::from)
+                } else {
+                    Some(PathBuf::from(suffix))
+                };
+                target = file.as_deref().and_then(Path::parent).map(Path::to_owned);
+                select = file;
+            } else if path.is_file() {
+                select = Some(path.clone());
+                target = path.parent().map(Path::to_owned);
+            }
+        }
+        let start = target
+            .filter(|p| p.is_dir())
             .map(Location::Folder)
-            .unwrap_or(Location::Home);
+            .unwrap_or(if settings.start_pc {
+                Location::Pc
+            } else {
+                Location::Home
+            });
+        let icon_size = f32::from(settings.icon_size);
         let mut s = Self {
-            settings: settings::load(),
+            settings,
             icons: IconCache::new(),
             tabs: vec![Tab::new(start)],
             active: 0,
@@ -143,7 +166,7 @@ impl Explorer {
             selected: Selection::default(),
             grid_cols: 1,
             page_size: 10,
-            icon_size: 44.,
+            icon_size,
             preview_open: false,
             preview: None,
             #[cfg(windows)]
@@ -160,11 +183,18 @@ impl Explorer {
             renaming: None,
             rename_buf: String::new(),
             focus_name: false,
+            appearance: crate::appearance::Appearance::load("explorer"),
+            appearance_open: false,
             deleting: None,
             removing: None,
             error: String::new(),
         };
         s.refresh();
+        if let Some(file) = select {
+            if s.entries.iter().any(|e| e.path == file) {
+                s.selected.replace(vec![file]);
+            }
+        }
         s
     }
     fn tr(&self, ru: &'static str, en: &'static str) -> &'static str {
@@ -342,7 +372,7 @@ impl Explorer {
     fn open(&mut self, p: PathBuf) {
         if p.is_dir() {
             self.navigate(Location::Folder(p))
-        } else if self.report(fs_ops::open_path(&p)) {
+        } else if self.report(fs_ops::open_path(&p)) && self.settings.show_recent {
             self.recent.retain(|x| x != &p);
             self.recent.insert(0, p);
             self.recent.truncate(20)
@@ -917,7 +947,8 @@ impl Explorer {
                 if clear {
                     q.clear()
                 }
-                let scan = !q.trim().is_empty()
+                let scan = self.settings.search_on_enter
+                    && !q.trim().is_empty()
                     && res.lost_focus()
                     && ui.input(|i| i.key_pressed(Key::Enter));
                 if scan && self.dir().is_some() {
@@ -952,6 +983,10 @@ impl Explorer {
     fn options(&mut self, ui: &mut Ui) {
         ui.visuals_mut().widgets.inactive.bg_stroke =
             Stroke::new(1_f32, Palette::from_theme(self.settings.theme).text_dim);
+        if ui.button("Оформление WiRusto…").clicked() {
+            self.appearance_open = true;
+            ui.close_menu();
+        }
         let compact = self.tr("Компактный вид", "Compact view");
         ui.checkbox(&mut self.settings.compact, compact);
         let hidden = self.tr("Скрытые элементы", "Hidden items");
@@ -1176,7 +1211,7 @@ impl Explorer {
                         )))
                         .clicked()
                     {
-                        self.report(fs_ops::open_terminal(&dir));
+                        self.report(fs_ops::open_terminal(&dir, self.settings.powershell));
                         ui.close_menu()
                     }
                     if ui
@@ -1200,12 +1235,7 @@ impl Explorer {
                     ))
                     .clicked()
                 {
-                    #[cfg(windows)]
-                    self.report(crate::shell::options());
-                    #[cfg(not(windows))]
-                    {
-                        self.show_settings = true;
-                    }
+                    self.show_settings = true;
                     ui.close_menu()
                 }
             });
@@ -1992,6 +2022,39 @@ impl Explorer {
                     self.options(ui);
                     let label = self.tr("Открывать одним щелчком", "Single-click to open items");
                     ui.checkbox(&mut self.settings.single_click, label);
+                    ui.checkbox(
+                        &mut self.settings.start_pc,
+                        "Открывать «Этот компьютер» при запуске",
+                    );
+                    if ui
+                        .checkbox(&mut self.settings.show_recent, "Показывать недавние файлы")
+                        .changed()
+                        && !self.settings.show_recent
+                    {
+                        self.recent.clear();
+                    }
+                    ui.checkbox(
+                        &mut self.settings.search_on_enter,
+                        "Искать по подпапкам по Enter",
+                    );
+                    ui.checkbox(
+                        &mut self.settings.powershell,
+                        "Открывать PowerShell из меню терминала",
+                    );
+                    if ui
+                        .add(
+                            Slider::new(&mut self.settings.icon_size, 24..=100)
+                                .text("Размер значков"),
+                        )
+                        .changed()
+                    {
+                        self.icon_size = f32::from(self.settings.icon_size);
+                    }
+                    #[cfg(windows)]
+                    if ui.button("Системные параметры папок…").clicked() {
+                        self.report(crate::shell::options());
+                    }
+
                     if ui
                         .button(self.tr("Восстановить значения по умолчанию", "Restore defaults"))
                         .clicked()
@@ -2004,6 +2067,9 @@ impl Explorer {
     }
 }
 impl eframe::App for Explorer {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.check_transfer(ctx);
         if let Some(job) = &self.removing {
@@ -2086,17 +2152,23 @@ impl eframe::App for Explorer {
                 (_, false) => self.settings.view = ViewMode::Details,
             }
         }
-        let p = Palette::from_theme(old.theme);
+        let mut p = Palette::from_theme(old.theme);
+        p.accent = self.appearance.accent();
         if ctx.style().visuals.panel_fill != p.bg
             || ctx.style().visuals.override_text_color != Some(p.text)
         {
             theme::apply(ctx, p, old.theme)
         }
+        self.appearance.apply(ctx);
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Comma)) {
+            self.appearance_open = !self.appearance_open;
+        }
         self.shortcuts(ctx);
         let enabled = self.deleting.is_none() && self.renaming.is_none() && !self.show_settings;
+        let appearance = self.appearance;
         let frame = |color, x, y| {
             Frame::none()
-                .fill(color)
+                .fill(appearance.surface(color))
                 .inner_margin(Margin::symmetric(x, y))
         };
         TopBottomPanel::top("tabs")
@@ -2283,6 +2355,10 @@ impl eframe::App for Explorer {
                 }
             });
         self.dialogs(ctx);
+        if self.appearance_open {
+            self.appearance
+                .dialog(ctx, "explorer", &mut self.appearance_open);
+        }
         crate::caption::resize(ctx);
         if old != self.settings {
             if old.show_hidden != self.settings.show_hidden {

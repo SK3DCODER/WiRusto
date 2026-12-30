@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[path = "../../shared/appearance.rs"]
+mod appearance;
 #[path = "../../shared/caption.rs"]
 mod caption;
 #[path = "../../shared/fonts.rs"]
@@ -26,6 +28,7 @@ fn main() -> eframe::Result {
         eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
                 .with_decorations(false)
+                .with_transparent(true)
                 .with_inner_size([1024.0, 660.0])
                 .with_min_inner_size([680.0, 440.0])
                 .with_icon(icon),

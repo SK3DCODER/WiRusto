@@ -195,15 +195,19 @@ pub fn open_path(p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn open_terminal(dir: &Path) -> std::io::Result<()> {
+pub fn open_terminal(dir: &Path, powershell: bool) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let bundled = std::env::current_exe()?.with_file_name("WiRusto CMD.exe");
+        let bundled = std::env::current_exe()?.with_file_name(if powershell {
+            "WiRusto PowerShell.exe"
+        } else {
+            "WiRusto CMD.exe"
+        });
         if !bundled.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "WiRusto CMD.exe",
+                "WiRusto terminal",
             ));
         }
         Command::new(bundled)
@@ -211,6 +215,8 @@ pub fn open_terminal(dir: &Path) -> std::io::Result<()> {
             .creation_flags(0x10)
             .spawn()?;
     }
+    #[cfg(not(windows))]
+    let _ = powershell;
     #[cfg(not(windows))]
     Command::new("x-terminal-emulator")
         .current_dir(dir)
