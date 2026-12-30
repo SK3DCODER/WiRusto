@@ -204,7 +204,54 @@ impl TaskManager {
             FontId::proportional(12.),
             p.dim,
         );
-        graph(ui, r, &self.hist.samples[i], colors[i], scale(i), true, p);
+        if i == 0 {
+            let response = ui.interact(r, ui.id().with("cpu_graph"), Sense::click());
+            if response.double_clicked() {
+                self.logical = !self.logical;
+            }
+            let mut choice = self.logical;
+            response.context_menu(|ui| {
+                for (logical, name) in [
+                    (false, self.tr("Общая нагрузка", "Overall utilization")),
+                    (true, self.tr("Логические процессоры", "Logical processors")),
+                ] {
+                    if ui.selectable_label(choice == logical, name).clicked() {
+                        choice = logical;
+                        ui.close_menu();
+                    }
+                }
+            });
+            self.logical = choice;
+        }
+        if i == 0 && self.logical && !self.cores.is_empty() {
+            let n = self.cores.len();
+            let cols = ((n as f32 * r.aspect_ratio()).sqrt().round() as usize).clamp(1, n);
+            let size = r.size() / vec2(cols as f32, n.div_ceil(cols) as f32);
+            for (index, data) in self.cores.iter().enumerate() {
+                let cell = Rect::from_min_size(
+                    r.min + size * vec2((index % cols) as f32, (index / cols) as f32),
+                    size,
+                )
+                .shrink(1.5);
+                graph(ui, cell, data, colors[0], 100., cell.width() > 95., p);
+                if ui.rect_contains_pointer(cell) {
+                    show_tooltip_at_pointer(
+                        ui.ctx(),
+                        ui.layer_id(),
+                        ui.id().with("cpu_tip"),
+                        |ui| {
+                            ui.label(format!(
+                                "{} {index} · {:.1}%",
+                                titles[0],
+                                data.back().copied().unwrap_or_default()
+                            ));
+                        },
+                    );
+                }
+            }
+        } else {
+            graph(ui, r, &self.hist.samples[i], colors[i], scale(i), true, p);
+        }
         paint.text(
             r.left_bottom() + vec2(0., 3.),
             Align2::LEFT_TOP,

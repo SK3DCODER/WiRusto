@@ -100,13 +100,7 @@ pub fn colored_row(
 ) {
     let painter = p.with_clip_rect(r.intersect(p.clip_rect()));
     let center = r.left_center();
-    painter.text(
-        center + vec2(10., 0.),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::new(18., FontFamily::Name("fluent".into())),
-        color,
-    );
+    centered_icon(&painter, center + vec2(10., 0.), icon, 18., color);
     painter.text(
         center + vec2(31., 0.),
         Align2::LEFT_CENTER,
@@ -114,6 +108,18 @@ pub fn colored_row(
         FontId::proportional(size),
         text,
     );
+}
+
+pub fn centered_icon(painter: &Painter, center: Pos2, icon: char, size: f32, color: Color32) {
+    let galley = painter.layout_no_wrap(
+        icon.to_string(),
+        FontId::new(size, FontFamily::Name("fluent".into())),
+        color,
+    );
+    let visual = galley.mesh_bounds;
+    if visual.is_positive() {
+        painter.galley(center - visual.center().to_vec2(), galley, color);
+    }
 }
 
 #[cfg(test)]

@@ -60,7 +60,7 @@ pub fn read(sys: &mut System, users: &Users, dt: f32) -> Vec<Proc> {
     let apps = crate::windows::applications();
     sys.processes()
         .values()
-        .filter(|p| p.thread_kind().is_none())
+        .filter(|p| p.thread_kind().is_none() && p.pid().as_u32() != 0)
         .map(|p| {
             let name = p.name().to_string_lossy().into_owned();
             let lower = name.to_lowercase();
@@ -235,5 +235,59 @@ mod metrics_tests {
         let mut rows = [sample(99), sample(11), sample(37)];
         sort(&mut rows, Sort::Cpu, true);
         assert_eq!(rows.map(|p| p.pid.as_u32()), [11, 37, 99]);
+    }
+}
+
+#[cfg(any(windows, test))]
+pub fn busy_percent(previous: [u64; 3], current: [u64; 3]) -> Option<f32> {
+    // Windows kernel time includes idle time. All three counters are cumulative.
+    let [idle, kernel, user] = current;
+    let total = kernel
+        .checked_sub(previous[1])?
+        .checked_add(user.checked_sub(previous[2])?)?;
+    let busy = total.checked_sub(idle.checked_sub(previous[0])?)?;
+    (total != 0).then_some(100. * busy as f32 / total as f32)
+}
+#[cfg(any(windows, test))]
+pub fn approval(data: &[u8]) -> Option<bool> {
+    if data.len() != 12 || data[1..4] != [0, 0, 0] {
+        return None;
+    }
+    match data[0] {
+        2 | 6 => Some(true),
+        3 | 7 => Some(false),
+        _ => None,
+    }
+}
+#[cfg(any(windows, test))]
+pub fn changed_approval(mut data: Vec<u8>, enable: bool, now: u64) -> Option<Vec<u8>> {
+    approval(&data)?;
+    data[0] = (data[0] & !1) | u8::from(!enable);
+    data[4..].copy_from_slice(&if enable { 0 } else { now }.to_le_bytes());
+    Some(data)
+}
+#[cfg(test)]
+mod counters {
+    use super::*;
+    #[test]
+    fn load_excludes_idle() {
+        assert_eq!(busy_percent([1, 2, 3], [61, 82, 23]), Some(40.));
+        assert_eq!(busy_percent([0; 3], [100, 100, 0]), Some(0.));
+        assert_eq!(busy_percent([0; 3], [0, 80, 20]), Some(100.));
+        assert_eq!(busy_percent([0; 3], [0; 3]), None);
+        assert_eq!(busy_percent([5; 3], [0; 3]), None);
+    }
+    #[test]
+    fn toggle_preserves_approval_family() {
+        for code in [2, 6] {
+            let mut original = vec![0; 12];
+            original[0] = code;
+            let off = changed_approval(original.clone(), false, 123).unwrap();
+            assert_eq!(approval(&off), Some(false));
+            assert_eq!(off[4], 123);
+            assert_eq!(changed_approval(off, true, 456).unwrap(), original);
+        }
+        assert!(changed_approval(vec![99; 12], false, 1).is_none());
+        assert_eq!(approval(&[2]), None);
     }
 }

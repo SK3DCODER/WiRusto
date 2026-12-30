@@ -81,46 +81,50 @@ pub fn read_dir(path: &Path, show_hidden: bool, filter: &str) -> std::io::Result
     let q = filter.trim().to_lowercase();
     let mut out = Vec::new();
     for item in rd {
-        let item = item?;
-        let p = item.path();
-        let name = item.file_name().to_string_lossy().to_string();
-        if !q.is_empty() && !name.to_lowercase().contains(&q) {
-            continue;
+        if let Some(row) = entry(item?, show_hidden, &q) {
+            out.push(row)
         }
-        let Ok(meta) = item.metadata() else { continue };
-        #[cfg(target_os = "windows")]
-        let is_hidden = (meta.file_attributes() & 0x2) != 0;
-        #[cfg(not(target_os = "windows"))]
-        let is_hidden = name.starts_with('.');
-        if !show_hidden && is_hidden {
-            continue;
-        }
-        let is_dir = meta.is_dir();
-        let size = if is_dir { 0 } else { meta.len() };
-        let modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let ext = if is_dir {
-            String::new()
-        } else {
-            p.extension()
-                .map(|e| e.to_string_lossy().to_uppercase())
-                .unwrap_or_default()
-        };
-        out.push(Entry {
-            name,
-            path: p,
-            is_dir,
-            is_hidden,
-            size,
-            modified,
-            ext,
-        });
     }
     Ok(out)
+}
+pub fn entry(item: fs::DirEntry, show_hidden: bool, q: &str) -> Option<Entry> {
+    let p = item.path();
+    let name = item.file_name().to_string_lossy().to_string();
+    if !q.is_empty() && !name.to_lowercase().contains(q) {
+        return None;
+    }
+    let meta = item.metadata().ok()?;
+    #[cfg(target_os = "windows")]
+    let is_hidden = (meta.file_attributes() & 0x2) != 0;
+    #[cfg(not(target_os = "windows"))]
+    let is_hidden = name.starts_with('.');
+    if !show_hidden && is_hidden {
+        return None;
+    }
+    let is_dir = meta.is_dir();
+    let size = if is_dir { 0 } else { meta.len() };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ext = if is_dir {
+        String::new()
+    } else {
+        p.extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .unwrap_or_default()
+    };
+    Some(Entry {
+        name,
+        path: p,
+        is_dir,
+        is_hidden,
+        size,
+        modified,
+        ext,
+    })
 }
 
 pub fn fmt_size(bytes: u64) -> String {
@@ -192,13 +196,25 @@ pub fn open_path(p: &Path) -> std::io::Result<()> {
 }
 
 pub fn open_terminal(dir: &Path) -> std::io::Result<()> {
-    Command::new(if cfg!(windows) {
-        "powershell"
-    } else {
-        "x-terminal-emulator"
-    })
-    .current_dir(dir)
-    .spawn()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let bundled = std::env::current_exe()?.with_file_name("WiRusto CMD.exe");
+        if !bundled.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "WiRusto CMD.exe",
+            ));
+        }
+        Command::new(bundled)
+            .current_dir(dir)
+            .creation_flags(0x10)
+            .spawn()?;
+    }
+    #[cfg(not(windows))]
+    Command::new("x-terminal-emulator")
+        .current_dir(dir)
+        .spawn()?;
     Ok(())
 }
 

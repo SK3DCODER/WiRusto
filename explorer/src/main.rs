@@ -8,6 +8,7 @@ mod fonts;
 mod fs_ops;
 mod icons;
 mod preview;
+mod search;
 mod selection;
 mod settings;
 #[cfg(windows)]

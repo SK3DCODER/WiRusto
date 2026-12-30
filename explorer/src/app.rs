@@ -91,6 +91,7 @@ pub struct Explorer {
     tabs: Vec<Tab>,
     active: usize,
     entries: Vec<Entry>,
+    scan: Option<crate::search::Job>,
     drives: Vec<Drive>,
     folders: std::collections::HashMap<&'static str, PathBuf>,
     selected: Selection,
@@ -115,6 +116,7 @@ pub struct Explorer {
     rename_buf: String,
     focus_name: bool,
     deleting: Option<(Vec<PathBuf>, bool)>,
+    removing: Option<std::thread::JoinHandle<Vec<String>>>,
     error: String,
 }
 impl Explorer {
@@ -132,6 +134,7 @@ impl Explorer {
             tabs: vec![Tab::new(start)],
             active: 0,
             entries: vec![],
+            scan: None,
             drives: fs_ops::list_drives(),
             folders: FOLDERS
                 .iter()
@@ -158,6 +161,7 @@ impl Explorer {
             rename_buf: String::new(),
             focus_name: false,
             deleting: None,
+            removing: None,
             error: String::new(),
         };
         s.refresh();
@@ -252,6 +256,7 @@ impl Explorer {
         })
     }
     fn refresh(&mut self) {
+        self.scan = None;
         self.entries = Vec::new();
         self.preview = None;
         if let Some(dir) = self.dir() {
@@ -465,6 +470,9 @@ impl Explorer {
         self.refresh();
     }
     fn delete(&mut self, permanent: bool) {
+        if self.removing.is_some() || self.pending.is_some() {
+            return;
+        }
         let paths = self.selected.targets(&self.entries);
         if !paths.is_empty() {
             self.deleting = Some((paths, permanent || !cfg!(windows)))
@@ -580,6 +588,7 @@ impl Explorer {
                         I if m.command => self.selected.all(&self.entries, true),
                         D if m.command => self.delete(false),
                         Delete => self.delete(m.shift),
+                        Escape if self.scan.is_some() => self.refresh(),
                         Escape => self.selected.clear(),
                         F5 => {
                             self.error.clear();
@@ -908,7 +917,25 @@ impl Explorer {
                 if clear {
                     q.clear()
                 }
-                if (clear || res.changed()) && self.dir().is_some() {
+                let scan = !q.trim().is_empty()
+                    && res.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter));
+                if scan && self.dir().is_some() {
+                    self.error.clear();
+                    match crate::search::start(
+                        self.dir().unwrap().to_owned(),
+                        self.settings.show_hidden,
+                        self.tabs[self.active].search.clone(),
+                    ) {
+                        Ok(job) => {
+                            self.scan = Some(job);
+                            self.entries.clear();
+                            self.selected.clear();
+                            self.preview = None;
+                        }
+                        Err(e) => self.error = e.to_string(),
+                    }
+                } else if (clear || res.changed()) && self.dir().is_some() {
                     self.refresh()
                 }
             });
@@ -1608,7 +1635,12 @@ impl Explorer {
         if self.entries.is_empty() {
             ui.add_space(24.);
             ui.vertical_centered(|ui| {
-                ui.weak(if !self.error.is_empty() {
+                ui.weak(if self.scan.is_some() {
+                    self.tr(
+                        "Поиск во вложенных папках…  Esc — отмена",
+                        "Searching subfolders…  Esc to cancel",
+                    )
+                } else if !self.error.is_empty() {
                     self.tr("Не удалось прочитать папку", "Could not read folder")
                 } else if self.tabs[self.active].search.is_empty() {
                     self.tr("Эта папка пуста", "This folder is empty")
@@ -1707,7 +1739,18 @@ impl Explorer {
                             );
                         }
                         let color = if e.is_hidden { p.text_dim } else { p.text };
-                        let name = self.display_name(e);
+                        let mut name = self.display_name(e);
+                        if !self.tabs[self.active].search.is_empty() {
+                            res.clone().on_hover_text(e.path.display().to_string());
+                            if let Some(parent) = e
+                                .path
+                                .parent()
+                                .and_then(|p| p.strip_prefix(self.dir()?).ok())
+                                .filter(|p| !p.as_os_str().is_empty())
+                            {
+                                name = format!("{}  ·  {}", name, parent.display());
+                            }
+                        }
                         if icons {
                             painter.text(
                                 r.center_bottom() - vec2(0., 18.),
@@ -1862,32 +1905,63 @@ impl Explorer {
             } else {
                 format!("{}: {}", self.tr("Выбрано", "Selected"), paths.len())
             };
-            Window::new(prompt)
+            let p = Palette::from_theme(self.settings.theme);
+            let confirmed = Window::new(prompt)
+                .id(Id::new("confirm_delete"))
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(label);
+                    ui.set_width(330.);
                     ui.horizontal(|ui| {
-                        if ui.button(self.tr("Отмена", "Cancel")).clicked() || esc {
-                            self.deleting = None
-                        }
-                        if ui.button(self.tr("Удалить", "Delete")).clicked() {
-                            if let Some((paths, permanent)) = self.deleting.take() {
-                                self.error = paths
-                                    .iter()
-                                    .filter_map(|p| {
-                                        fs_ops::remove_path(p, permanent)
-                                            .err()
-                                            .map(|e| format!("{} — {e}", p.display()))
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                self.refresh();
-                            }
-                        }
+                        ui.label(self.glyph('\u{e74d}').color(p.accent));
+                        ui.label(self.tr("Выбрано для удаления", "Selected for deletion"));
                     });
+                    ui.add_space(8.);
+                    ui.add(Label::new(label).truncate());
+                    if *permanent {
+                        ui.weak(self.tr(
+                            "Элементы будут удалены без восстановления из корзины.",
+                            "These items cannot be restored from the Recycle Bin.",
+                        ));
+                    }
+                    ui.add_space(12.);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let yes = ui
+                            .add_sized([96., 30.], Button::new(self.tr("Удалить", "Delete")))
+                            .clicked();
+                        let no = ui
+                            .add_sized([96., 30.], Button::new(self.tr("Отмена", "Cancel")))
+                            .clicked();
+                        (yes, no)
+                    })
+                    .inner
                 });
+            let (yes, no) = confirmed.and_then(|r| r.inner).unwrap_or_default();
+            if yes {
+                if let Some((paths, permanent)) = self.deleting.take() {
+                    let ctx = ctx.clone();
+                    match std::thread::Builder::new()
+                        .name("recycle-items".into())
+                        .spawn(move || {
+                            let errors = paths
+                                .iter()
+                                .filter_map(|path| {
+                                    fs_ops::remove_path(path, permanent)
+                                        .err()
+                                        .map(|e| format!("{} — {e}", path.display()))
+                                })
+                                .collect();
+                            ctx.request_repaint();
+                            errors
+                        }) {
+                        Ok(job) => self.removing = Some(job),
+                        Err(e) => self.error = e.to_string(),
+                    }
+                }
+            } else if no || esc {
+                self.deleting = None;
+            }
         } else if self.show_settings {
             let mut open = !esc;
             Window::new(self.tr("Параметры проводника", "Folder Options"))
@@ -1928,6 +2002,44 @@ impl Explorer {
 impl eframe::App for Explorer {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.check_transfer(ctx);
+        if let Some(job) = &self.removing {
+            if job.is_finished() {
+                self.error = self
+                    .removing
+                    .take()
+                    .unwrap()
+                    .join()
+                    .map(|r| r.join("\n"))
+                    .unwrap_or_else(|_| self.tr("Удаление прервано", "Delete interrupted").into());
+                self.refresh();
+            } else {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+        if let Some(job) = &self.scan {
+            match job.results.try_recv() {
+                Ok((hits, partial)) => {
+                    self.scan = None;
+                    self.entries = hits;
+                    self.sort_entries();
+                    if partial {
+                        self.error = self
+                            .tr("Показана часть результатов", "Partial search results")
+                            .into();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100))
+                }
+                Err(_) => {
+                    self.scan = None;
+                    self.error = self.tr("Поиск прерван", "Search interrupted").into();
+                }
+            }
+        }
         let old = self.settings.clone();
         #[cfg(windows)]
         if ctx.input(|i| {
@@ -2018,7 +2130,9 @@ impl eframe::App for Explorer {
                     ui.disable()
                 }
                 ui.horizontal(|ui| {
-                    if let Some(job) = &self.pending {
+                    if self.removing.is_some() {
+                        ui.weak(self.tr("Удаление…", "Deleting…"));
+                    } else if let Some(job) = &self.pending {
                         ui.weak(format!(
                             "{}  {} / {}",
                             self.tr("Обработка", "Processing"),

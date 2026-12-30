@@ -14,7 +14,7 @@ enum Line {
 impl TaskManager {
     pub fn processes(&mut self, ui: &mut Ui, p: Palette) {
         let details = self.tab == 5;
-        let w = ui.available_width() - 10.;
+        let w = ui.available_width() - ui.spacing().scroll.bar_width - 12.;
         let cpu = self.hist.samples[0].back().copied().unwrap_or_default();
         let mem = self.hist.samples[1].back().copied().unwrap_or_default();
         let disk = self.hist.samples[2].back().copied().unwrap_or_default();
@@ -98,7 +98,11 @@ impl TaskManager {
             }
             if self.sort == col {
                 paint.text(
-                    r.left_top() + vec2(if metric { 9. } else { width - 9. }, 8.),
+                    if details {
+                        r.right_center() - vec2(6., 0.)
+                    } else {
+                        r.left_top() + vec2(if metric { 9. } else { width - 9. }, 8.)
+                    },
                     Align2::CENTER_CENTER,
                     if self.desc { "↓" } else { "↑" },
                     FontId::proportional(11.),
@@ -236,11 +240,11 @@ impl TaskManager {
                                     Color32::WHITE,
                                 );
                             } else {
-                                ui.painter().text(
+                                crate::fonts::centered_icon(
+                                    ui.painter(),
                                     icon_at,
-                                    Align2::CENTER_CENTER,
                                     '\u{e91c}',
-                                    FontId::new(16., FontFamily::Name("fluent".into())),
+                                    16.,
                                     p.accent,
                                 );
                             }
@@ -355,12 +359,8 @@ impl TaskManager {
                                         Color32::WHITE,
                                     );
                                 } else {
-                                    paint.text(
-                                        at,
-                                        Align2::CENTER_CENTER,
-                                        '\u{e91c}',
-                                        FontId::new(16., FontFamily::Name("fluent".into())),
-                                        p.accent,
+                                    crate::fonts::centered_icon(
+                                        &paint, at, '\u{e91c}', 16., p.accent,
                                     );
                                 }
                                 paint.text(
@@ -440,10 +440,7 @@ impl TaskManager {
                         .clicked()
                     {
                         #[cfg(windows)]
-                        let r = std::process::Command::new("explorer.exe")
-                            .arg("/select,")
-                            .arg(&path)
-                            .spawn();
+                        let r = crate::windows::reveal(&path);
                         #[cfg(not(windows))]
                         let r = std::process::Command::new("xdg-open")
                             .arg(path.parent().unwrap_or(&path))

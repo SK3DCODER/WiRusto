@@ -34,6 +34,8 @@ pub struct TaskManager {
     pub service: Option<String>,
     pub tab: usize,
     pub perf: usize,
+    pub logical: bool,
+    pub cores: Vec<std::collections::VecDeque<f32>>,
     pub expanded: bool,
     pub search: String,
     pub selected: Option<(Pid, u64)>,
@@ -51,6 +53,8 @@ pub struct TaskManager {
     pub run: Option<String>,
     last: Instant,
     pub force: bool,
+    #[cfg(windows)]
+    times: Option<[u64; 3]>,
     first: bool,
     inventory: Instant,
 }
@@ -70,6 +74,8 @@ impl TaskManager {
             service: None,
             tab: 0,
             perf: 0,
+            logical: false,
+            cores: Vec::new(),
             expanded: false,
             search: String::new(),
             selected: None,
@@ -87,6 +93,8 @@ impl TaskManager {
             run: None,
             last: Instant::now(),
             force: true,
+            #[cfg(windows)]
+            times: None,
             first: true,
             inventory: Instant::now(),
         };
@@ -171,10 +179,28 @@ impl TaskManager {
                 } else {
                     0.
                 };
+                self.cores.resize_with(self.sys.cpus().len(), || {
+                    std::collections::VecDeque::with_capacity(60)
+                });
+                for (samples, cpu) in self.cores.iter_mut().zip(self.sys.cpus()) {
+                    if samples.len() == 60 {
+                        samples.pop_front();
+                    }
+                    samples.push_back(cpu.cpu_usage().clamp(0., 100.));
+                }
+                let cpu = self.sys.global_cpu_usage();
+                #[cfg(windows)]
+                let cpu = crate::windows::times()
+                    .and_then(|now| {
+                        self.times
+                            .replace(now)
+                            .and_then(|old| model::busy_percent(old, now))
+                    })
+                    .unwrap_or(cpu);
                 self.hist.push(
                     &self.rows,
                     dt,
-                    self.sys.global_cpu_usage(),
+                    cpu.clamp(0., 100.),
                     self.sys.used_memory() as f32 * 100. / self.sys.total_memory().max(1) as f32,
                     net,
                 );
@@ -326,11 +352,20 @@ impl TaskManager {
                     {
                         self.hist.usage.clear()
                     }
+                } else if self.tab == 1 && self.rate == Rate::Paused {
+                    if ui
+                        .button(self.tr("Возобновить обновление", "Resume updates"))
+                        .clicked()
+                    {
+                        self.rate = Rate::Medium;
+                        settings::save(self.rate, self.dark, self.lang);
+                        self.force = true;
+                    }
                 } else if self.tab == 3 {
                     #[cfg(windows)]
                     if ui
                         .button(label(self.tr(
-                            "\u{e900}  Управление автозагрузкой",
+                            "\u{e900}  Параметры Windows",
                             "\u{e900}  Startup settings",
                         )))
                         .clicked()
