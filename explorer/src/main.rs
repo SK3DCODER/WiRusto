@@ -1,0 +1,34 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod fs_ops;
+mod icons;
+mod settings;
+mod theme;
+
+use eframe::egui;
+
+fn load_icon() -> egui::IconData {
+    let rgba = include_bytes!("../assets/explorer.rgba").to_vec();
+    egui::IconData {
+        rgba,
+        width: 64,
+        height: 64,
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let opts = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Проводник")
+            .with_icon(load_icon())
+            .with_inner_size([1020.0, 620.0])
+            .with_min_inner_size([640.0, 400.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Explorer",
+        opts,
+        Box::new(|cc| Ok(Box::new(app::Explorer::new(cc)))),
+    )
+}
