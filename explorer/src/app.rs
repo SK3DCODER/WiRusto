@@ -1926,15 +1926,19 @@ impl Explorer {
                         ));
                     }
                     ui.add_space(12.);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let yes = ui
-                            .add_sized([96., 30.], Button::new(self.tr("Удалить", "Delete")))
-                            .clicked();
-                        let no = ui
-                            .add_sized([96., 30.], Button::new(self.tr("Отмена", "Cancel")))
-                            .clicked();
-                        (yes, no)
-                    })
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 34.),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            let yes = ui
+                                .add_sized([96., 30.], Button::new(self.tr("Удалить", "Delete")))
+                                .clicked();
+                            let no = ui
+                                .add_sized([96., 30.], Button::new(self.tr("Отмена", "Cancel")))
+                                .clicked();
+                            (yes, no)
+                        },
+                    )
                     .inner
                 });
             let (yes, no) = confirmed.and_then(|r| r.inner).unwrap_or_default();
