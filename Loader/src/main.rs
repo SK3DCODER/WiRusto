@@ -26,6 +26,8 @@ fn layout() -> std::io::Result<install::Layout> {
             .ok_or_else(|| Error::other("AppData"))?
             .join("Microsoft/Windows/Start Menu/Programs"),
         desktop: dirs::desktop_dir(),
+        taskbar: dirs::data_dir()
+            .map(|d| d.join("Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar")),
         system: native::originals()?,
     })
 }
@@ -34,6 +36,7 @@ enum Operation {
     Remove,
     EmbeddedUpdate,
     Repair,
+    SwitchShortcuts,
     Download(updates::Release),
 }
 #[derive(Clone, Copy)]
@@ -148,6 +151,14 @@ fn perform(operation: Operation, switch: bool, desktop: bool) -> std::io::Result
         Operation::Repair => {
             paths.repair_shortcuts(desktop)?;
             Ok("Ярлыки WiRusto восстановлены.".into())
+        }
+        Operation::SwitchShortcuts => {
+            let n = paths.switch_shortcuts()?;
+            Ok(if n > 0 {
+                format!("Переключено ярлыков: {n}. Если значок открывает Windows, закрепите запущенное приложение WiRusto.")
+            } else {
+                "Новых подходящих ярлыков нет. Чтобы закрепить WiRusto, сначала откройте нужное приложение.".into()
+            })
         }
         Operation::Download(release) => {
             let data = updates::download(&release)?;
@@ -348,7 +359,11 @@ impl Setup {
         ui.add_space(12.);
         if !self.remove {
             ui.radio_value(&mut self.switch, false, "Установить рядом");
-            ui.radio_value(&mut self.switch, true, "Переключить подходящие ярлыки");
+            ui.radio_value(
+                &mut self.switch,
+                true,
+                "Переключить ярлыки, включая панель задач",
+            );
             ui.checkbox(
                 &mut self.desktop,
                 "Создать ярлык «Панель WiRusto» на рабочем столе",
@@ -390,6 +405,12 @@ impl Setup {
             );
             if ui.button("Мои приложения").clicked() {
                 self.page = 3;
+            }
+            if ui
+                .button("Переключить ярлыки панели задач и «Пуска»")
+                .clicked()
+            {
+                self.operation(ctx, Operation::SwitchShortcuts);
             }
             if ui.button("Восстановить ярлыки").clicked() {
                 self.operation(ctx, Operation::Repair);

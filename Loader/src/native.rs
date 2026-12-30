@@ -102,3 +102,15 @@ pub fn refresh_folder(folder: &Path) {
         )
     }
 }
+
+pub fn refresh_link(link: &Path) {
+    let path = HSTRING::from(link.as_os_str());
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW,
+            Some(path.as_ptr().cast()),
+            None,
+        )
+    }
+}
