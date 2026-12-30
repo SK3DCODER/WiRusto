@@ -16,7 +16,7 @@ jobs:
           GH_REPO: SK3DCODER/WiRusto
         run: |
           set -euo pipefail
-          for tag in v0.2.1-preview.1 v0.2.0-preview.1; do
+          for tag in v0.2.2-preview.1; do
             download="https://raw.githubusercontent.com/$GH_REPO/$tag/dist"
             curl -fsSL --proto '=https' "$download/WiRusto-Setup-x64.exe" -o WiRusto-Setup-x64.exe
             if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq WiRusto-Setup-x64.exe; then
