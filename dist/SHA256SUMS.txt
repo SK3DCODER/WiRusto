@@ -1,0 +1,2 @@
+923b4b45bcac187cc509146a2de8717d49ae4bd12293f7c490700f5ad3d7fe71  WiRusto-CLI-x64.zip
+7cdeb0c7f0a9bbeec3f7e4cdd2ba7947c6fa7794fb5bc81b95b6778e90b35e64  WiRusto-Setup-x64.exe
