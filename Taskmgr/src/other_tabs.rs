@@ -78,6 +78,7 @@ impl TaskManager {
         }
     }
     pub fn other(&mut self, ui: &mut Ui, p: Palette) {
+        ui.spacing_mut().scroll = style::ScrollStyle::solid();
         let q = self.search.trim().to_lowercase();
         let state = self.tr("Состояние", "Status");
         let name = self.tr("Имя", "Name");
@@ -102,7 +103,7 @@ impl TaskManager {
             ],
             _ => [name, "PID", state, self.tr("Описание", "Description")],
         };
-        let w = ui.available_width() - ui.spacing().scroll.bar_width - 12.;
+        let w = ui.available_width() - ui.spacing().scroll.allocated_width() - 12.;
         let widths = if self.tab == 2 {
             [w * 0.5, w * 0.22, w * 0.28, 0.]
         } else if self.tab == 4 {
@@ -186,135 +187,140 @@ impl TaskManager {
         let mut action = None;
         #[cfg(windows)]
         let mut startup_action = None;
-        ScrollArea::vertical().show_rows(ui, 29., filtered.len(), |ui, range| {
-            for index in range {
-                let i = filtered[index];
-                let (r, res) = ui.allocate_exact_size(vec2(w, 29.), Sense::click());
-                if res.hovered() {
-                    ui.painter().rect_filled(r, 3., p.hover);
-                }
-                match self.tab {
-                    2 => {
-                        let (key, (secs, bytes)) = usage[i];
-                        draw(
-                            ui,
-                            r,
-                            [key, &format!("{secs:.2}"), &model::mem(*bytes), ""],
-                            p.text,
-                        )
+        ScrollArea::vertical().auto_shrink([false, true]).show_rows(
+            ui,
+            29.,
+            filtered.len(),
+            |ui, range| {
+                for index in range {
+                    let i = filtered[index];
+                    let (r, res) = ui.allocate_exact_size(vec2(w, 29.), Sense::click());
+                    if res.hovered() {
+                        ui.painter().rect_filled(r, 3., p.hover);
                     }
-                    3 => {
-                        let row = &self.startup[i];
-                        let status = match row.enabled {
-                            None => "—",
-                            Some(true) => self.lang.t("Включено", "Enabled"),
-                            Some(false) => self.lang.t("Отключено", "Disabled"),
-                        };
-                        draw(
-                            ui,
-                            r,
-                            [
-                                &row.name,
-                                status,
-                                if row.machine {
-                                    self.lang.t("Все", "All users")
-                                } else {
-                                    self.lang.t("Текущий", "Current")
-                                },
-                                &row.command,
-                            ],
-                            p.text,
-                        );
-                        #[cfg(windows)]
-                        if let Some(enabled) = row.enabled {
-                            let title = if enabled {
-                                self.lang.t("Отключить", "Disable")
-                            } else {
-                                self.lang.t("Включить", "Enable")
-                            };
-                            let r = Rect::from_min_size(
-                                r.min + vec2(widths[0], 0.),
-                                vec2(widths[1], r.height()),
-                            )
-                            .shrink2(vec2(3., 2.));
-                            let toggle = ui
-                                .interact(r, ui.id().with(("approval", i)), Sense::click())
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(title);
-                            ui.painter().rect_stroke(
+                    match self.tab {
+                        2 => {
+                            let (key, (secs, bytes)) = usage[i];
+                            draw(
+                                ui,
                                 r,
-                                4.,
-                                Stroke::new(
-                                    1_f32,
-                                    if toggle.hovered() { p.accent } else { p.border },
-                                ),
+                                [key, &format!("{secs:.2}"), &model::mem(*bytes), ""],
+                                p.text,
+                            )
+                        }
+                        3 => {
+                            let row = &self.startup[i];
+                            let status = match row.enabled {
+                                None => "—",
+                                Some(true) => self.lang.t("Включено", "Enabled"),
+                                Some(false) => self.lang.t("Отключено", "Disabled"),
+                            };
+                            draw(
+                                ui,
+                                r,
+                                [
+                                    &row.name,
+                                    status,
+                                    if row.machine {
+                                        self.lang.t("Все", "All users")
+                                    } else {
+                                        self.lang.t("Текущий", "Current")
+                                    },
+                                    &row.command,
+                                ],
+                                p.text,
                             );
-                            if toggle.clicked() {
-                                startup_action = Some(i);
-                            }
-                            res.context_menu(|ui| {
-                                if ui.button(title).clicked() {
+                            #[cfg(windows)]
+                            if let Some(enabled) = row.enabled {
+                                let title = if enabled {
+                                    self.lang.t("Отключить", "Disable")
+                                } else {
+                                    self.lang.t("Включить", "Enable")
+                                };
+                                let r = Rect::from_min_size(
+                                    r.min + vec2(widths[0], 0.),
+                                    vec2(widths[1], r.height()),
+                                )
+                                .shrink2(vec2(3., 2.));
+                                let toggle = ui
+                                    .interact(r, ui.id().with(("approval", i)), Sense::click())
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(title);
+                                ui.painter().rect_stroke(
+                                    r,
+                                    4.,
+                                    Stroke::new(
+                                        1_f32,
+                                        if toggle.hovered() { p.accent } else { p.border },
+                                    ),
+                                );
+                                if toggle.clicked() {
                                     startup_action = Some(i);
-                                    ui.close_menu();
+                                }
+                                res.context_menu(|ui| {
+                                    if ui.button(title).clicked() {
+                                        startup_action = Some(i);
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                            res.on_hover_text(&row.command);
+                        }
+                        4 => {
+                            let (key, (n, cpu, mem)) = users[i];
+                            draw(
+                                ui,
+                                r,
+                                [
+                                    key,
+                                    &n.to_string(),
+                                    &format!("{cpu:.1}%"),
+                                    &format!("{} MB", model::mem(mem)),
+                                ],
+                                p.text,
+                            );
+                        }
+                        _ => {
+                            let row = &self.services[i];
+                            if res.clicked() || res.secondary_clicked() {
+                                self.service = Some(row.name.clone())
+                            }
+                            if self.service.as_ref() == Some(&row.name) {
+                                ui.painter().rect_filled(r, 3., p.selected);
+                            }
+                            let state = match row.state {
+                                1 => self.lang.t("Остановлена", "Stopped"),
+                                4 => self.lang.t("Работает", "Running"),
+                                7 => self.lang.t("Пауза", "Paused"),
+                                _ => self.lang.t("Переход", "Pending"),
+                            };
+                            let pid = if row.pid > 0 {
+                                row.pid.to_string()
+                            } else {
+                                String::new()
+                            };
+                            draw(ui, r, [&row.name, &pid, state, &row.display], p.text);
+                            #[cfg(windows)]
+                            res.context_menu(|ui| {
+                                if matches!(row.state, 1 | 4)
+                                    && ui
+                                        .button(label(if row.state == 1 {
+                                            self.lang.t("\u{e915}  Запустить", "\u{e915}  Start")
+                                        } else {
+                                            self.lang.t("\u{e916}  Остановить", "\u{e916}  Stop")
+                                        }))
+                                        .clicked()
+                                {
+                                    action = Some((row.name.clone(), row.state == 1));
+                                    ui.close_menu()
                                 }
                             });
+                            res.on_hover_text(&row.display);
                         }
-                        res.on_hover_text(&row.command);
-                    }
-                    4 => {
-                        let (key, (n, cpu, mem)) = users[i];
-                        draw(
-                            ui,
-                            r,
-                            [
-                                key,
-                                &n.to_string(),
-                                &format!("{cpu:.1}%"),
-                                &format!("{} MB", model::mem(mem)),
-                            ],
-                            p.text,
-                        );
-                    }
-                    _ => {
-                        let row = &self.services[i];
-                        if res.clicked() || res.secondary_clicked() {
-                            self.service = Some(row.name.clone())
-                        }
-                        if self.service.as_ref() == Some(&row.name) {
-                            ui.painter().rect_filled(r, 3., p.selected);
-                        }
-                        let state = match row.state {
-                            1 => self.lang.t("Остановлена", "Stopped"),
-                            4 => self.lang.t("Работает", "Running"),
-                            7 => self.lang.t("Пауза", "Paused"),
-                            _ => self.lang.t("Переход", "Pending"),
-                        };
-                        let pid = if row.pid > 0 {
-                            row.pid.to_string()
-                        } else {
-                            String::new()
-                        };
-                        draw(ui, r, [&row.name, &pid, state, &row.display], p.text);
-                        #[cfg(windows)]
-                        res.context_menu(|ui| {
-                            if matches!(row.state, 1 | 4)
-                                && ui
-                                    .button(label(if row.state == 1 {
-                                        self.lang.t("\u{e915}  Запустить", "\u{e915}  Start")
-                                    } else {
-                                        self.lang.t("\u{e916}  Остановить", "\u{e916}  Stop")
-                                    }))
-                                    .clicked()
-                            {
-                                action = Some((row.name.clone(), row.state == 1));
-                                ui.close_menu()
-                            }
-                        });
-                        res.on_hover_text(&row.display);
                     }
                 }
-            }
-        });
+            },
+        );
         #[cfg(windows)]
         if let Some(i) = startup_action {
             self.report(crate::windows::set_startup(&self.startup[i]));

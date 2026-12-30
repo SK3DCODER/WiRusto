@@ -13,8 +13,9 @@ enum Line {
 }
 impl TaskManager {
     pub fn processes(&mut self, ui: &mut Ui, p: Palette) {
+        ui.spacing_mut().scroll = style::ScrollStyle::solid();
         let details = self.tab == 5;
-        let w = ui.available_width() - ui.spacing().scroll.bar_width - 12.;
+        let w = ui.available_width() - ui.spacing().scroll.allocated_width() - 12.;
         let cpu = self.hist.samples[0].back().copied().unwrap_or_default();
         let mem = self.hist.samples[1].back().copied().unwrap_or_default();
         let disk = self.hist.samples[2].back().copied().unwrap_or_default();
@@ -208,6 +209,7 @@ impl TaskManager {
         ui.spacing_mut().item_spacing.y = 0.;
         let row_h = if details { 24. } else { 31. };
         ScrollArea::vertical()
+            .auto_shrink([false, true])
             .id_salt(("rows", self.tab))
             .show_rows(ui, row_h, lines.len(), |ui, range| {
                 for n in range {
