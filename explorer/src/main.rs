@@ -1,11 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[path = "../../shared/caption.rs"]
 mod caption;
+#[path = "../../shared/fonts.rs"]
+mod fonts;
 mod fs_ops;
 mod icons;
+mod preview;
+mod selection;
 mod settings;
+#[cfg(windows)]
+mod shell;
 mod theme;
+mod transfer;
 
 use eframe::egui;
 

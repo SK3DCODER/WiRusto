@@ -1,7 +1,5 @@
 use crate::settings::Theme;
-use eframe::egui::{
-    self, Color32, FontData, FontDefinitions, FontFamily, Rounding, Stroke, Visuals,
-};
+use eframe::egui::{self, Color32, Rounding, Stroke, Visuals};
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -66,34 +64,6 @@ impl Palette {
     }
 }
 
-pub fn install_fonts(ctx: &egui::Context) {
-    let mut defs = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read("C:\\Windows\\Fonts\\segoeui.ttf") {
-        defs.font_data
-            .insert("segoe".to_owned(), FontData::from_owned(bytes));
-        defs.families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "segoe".to_owned());
-        defs.families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("segoe".to_owned());
-    }
-    // This subset uses the same code points as Segoe Fluent Icons.
-    defs.font_data.insert(
-        "fluent".into(),
-        FontData::from_static(include_bytes!("../assets/fluent-subset.ttf")),
-    );
-    defs.families
-        .insert(FontFamily::Name("fluent".into()), vec!["fluent".into()]);
-    defs.families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, "fluent".into());
-    ctx.set_fonts(defs);
-}
-
 pub fn apply(ctx: &egui::Context, p: Palette, theme: Theme) {
     let mut v = match theme {
         Theme::Light => Visuals::light(),
@@ -110,11 +80,12 @@ pub fn apply(ctx: &egui::Context, p: Palette, theme: Theme) {
     v.widgets.inactive.rounding = Rounding::same(5.);
     v.widgets.hovered.rounding = Rounding::same(5.);
     v.widgets.active.rounding = Rounding::same(5.);
+    v.widgets.inactive.fg_stroke = Stroke::new(1_f32, p.text);
     v.widgets.inactive.bg_fill = Color32::TRANSPARENT;
     v.widgets.hovered.bg_fill = p.hover;
     v.widgets.active.bg_fill = p.select;
     v.selection.bg_fill = p.select;
-    v.selection.stroke = Stroke::new(1.0_f32, p.select_border);
+    v.selection.stroke = Stroke::new(1.0_f32, p.text);
     v.override_text_color = Some(p.text);
     v.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
     v.widgets.hovered.weak_bg_fill = p.hover;

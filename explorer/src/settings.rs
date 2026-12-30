@@ -39,7 +39,7 @@ impl Default for Settings {
             lang: Lang::Ru,
             show_hidden: false,
             show_ext: true,
-            compact: false,
+            compact: true,
             sidebar: true,
             info: false,
             single_click: false,

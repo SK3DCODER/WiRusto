@@ -96,6 +96,9 @@ impl IconCache {
         if let Some(v) = self.map.get(&key) {
             return v.clone();
         }
+        if self.map.len() >= 256 {
+            self.map.clear();
+        }
         let tex = extract(ctx, path, is_dir);
         self.map.insert(key, tex.clone());
         tex

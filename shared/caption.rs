@@ -1,14 +1,14 @@
 //! Keep the tab strip and the window controls in the same row.
-use crate::theme::Palette;
+
 use eframe::egui::*;
 
 pub const WIDTH: f32 = 138.;
 
-pub fn controls(ui: &mut Ui, p: Palette) {
+pub fn controls(ui: &mut Ui, bg: Color32, hover: Color32, text: Color32) {
     let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
     let toggle = ViewportCommand::Maximized(!maximized);
     let drag = ui.allocate_response(
-        vec2((ui.available_width() - WIDTH - 6.).max(0.), 32.),
+        vec2((ui.available_width() - WIDTH - 6.).max(0.), 27.),
         Sense::click_and_drag(),
     );
     if drag.double_clicked() {
@@ -25,8 +25,8 @@ pub fn controls(ui: &mut Ui, p: Palette) {
     .into_iter()
     .enumerate()
     {
-        let (rect, _) = ui.allocate_exact_size(vec2(46., 33.), Sense::hover());
-        let r = rect.expand2(vec2(0., 3.)).translate(vec2(0., -3.));
+        let (rect, _) = ui.allocate_exact_size(vec2(46., 28.), Sense::hover());
+        let r = rect.expand2(vec2(0., 2.)).translate(vec2(0., -2.));
         let response = ui.interact(r, ui.id().with(("caption", i)), Sense::click());
         let paint = ui.painter();
         if response.hovered() {
@@ -36,7 +36,7 @@ pub fn controls(ui: &mut Ui, p: Palette) {
                 if i == 2 {
                     Color32::from_rgb(196, 43, 28)
                 } else {
-                    p.hover
+                    hover
                 },
             );
         }
@@ -45,7 +45,7 @@ pub fn controls(ui: &mut Ui, p: Palette) {
             if response.hovered() && i == 2 {
                 Color32::WHITE
             } else {
-                p.text
+                text
             },
         );
         let square = Rect::from_center_size(r.center(), vec2(10., 10.));
@@ -56,15 +56,7 @@ pub fn controls(ui: &mut Ui, p: Palette) {
             1 => {
                 if maximized {
                     paint.rect_stroke(square.translate(vec2(2., -2.)), 1., stroke);
-                    paint.rect_filled(
-                        square,
-                        1.,
-                        if response.hovered() {
-                            p.hover
-                        } else {
-                            p.tabbar
-                        },
-                    );
+                    paint.rect_filled(square, 1., if response.hovered() { hover } else { bg });
                 }
                 paint.rect_stroke(square, 1., stroke);
             }

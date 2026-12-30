@@ -4,6 +4,7 @@ use crate::{
     settings::{self, Lang, Settings, Theme, ViewMode},
     theme::{self, Palette},
 };
+use crate::{preview::Preview, selection::Selection, transfer::Transfer};
 use eframe::egui::*;
 use std::path::{Path, PathBuf};
 
@@ -92,11 +93,20 @@ pub struct Explorer {
     entries: Vec<Entry>,
     drives: Vec<Drive>,
     folders: std::collections::HashMap<&'static str, PathBuf>,
-    selected: Option<PathBuf>,
+    selected: Selection,
+    grid_cols: usize,
+    page_size: usize,
+    icon_size: f32,
+    preview_open: bool,
+    preview: Option<Preview>,
+    #[cfg(windows)]
+    shell_flags: u32,
+
     recent: Vec<PathBuf>,
     sort_col: SortCol,
     sort_asc: bool,
-    clip: Option<(PathBuf, bool)>,
+    clip: Option<Transfer>,
+    pending: Option<crate::transfer::Pending>,
     address: Option<String>,
     focus_address: bool,
     focus_search: bool,
@@ -104,25 +114,42 @@ pub struct Explorer {
     renaming: Option<PathBuf>,
     rename_buf: String,
     focus_name: bool,
-    deleting: Option<PathBuf>,
+    deleting: Option<(Vec<PathBuf>, bool)>,
     error: String,
 }
 impl Explorer {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
+        crate::fonts::install(&cc.egui_ctx);
+        let start = std::env::args_os()
+            .nth(1)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+            .map(Location::Folder)
+            .unwrap_or(Location::Home);
         let mut s = Self {
             settings: settings::load(),
             icons: IconCache::new(),
-            tabs: vec![Tab::new(Location::Home)],
+            tabs: vec![Tab::new(start)],
             active: 0,
             entries: vec![],
-            drives: Vec::new(),
-            folders: Default::default(),
-            selected: None,
+            drives: fs_ops::list_drives(),
+            folders: FOLDERS
+                .iter()
+                .filter_map(|&(en, ..)| fs_ops::user_folder(en).map(|p| (en, p)))
+                .collect(),
+            selected: Selection::default(),
+            grid_cols: 1,
+            page_size: 10,
+            icon_size: 44.,
+            preview_open: false,
+            preview: None,
+            #[cfg(windows)]
+            shell_flags: crate::shell::flags(),
             recent: vec![],
             sort_col: SortCol::Name,
             sort_asc: true,
             clip: None,
+            pending: None,
             address: None,
             focus_address: false,
             focus_search: false,
@@ -144,10 +171,10 @@ impl Explorer {
         }
     }
     fn glyph(&self, c: char) -> RichText {
-        RichText::new(c).font(FontId::new(18., FontFamily::Name("fluent".into())))
+        RichText::new(c).font(FontId::new(16., FontFamily::Name("fluent".into())))
     }
     fn button(&self, ui: &mut Ui, c: char, label: &str, enabled: bool) -> bool {
-        ui.add_enabled(enabled, Button::new(self.glyph(c)).min_size(vec2(32., 30.)))
+        ui.add_enabled(enabled, Button::new(self.glyph(c)).min_size(vec2(27., 24.)))
             .on_hover_text(label)
             .clicked()
     }
@@ -175,7 +202,8 @@ impl Explorer {
     fn switch(&mut self, index: usize) {
         self.active = index;
         self.address = None;
-        self.selected = None;
+        self.preview = None;
+        self.selected.clear();
         self.error.clear();
         self.refresh()
     }
@@ -210,6 +238,9 @@ impl Explorer {
     }
     fn close_tab(&mut self, i: usize, ctx: &Context) {
         if self.tabs.len() == 1 {
+            if self.pending.is_some() {
+                return;
+            }
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -221,7 +252,8 @@ impl Explorer {
         })
     }
     fn refresh(&mut self) {
-        self.entries.clear();
+        self.entries = Vec::new();
+        self.preview = None;
         if let Some(dir) = self.dir() {
             match fs_ops::read_dir(
                 dir,
@@ -242,12 +274,10 @@ impl Explorer {
                 .collect();
             self.drives = fs_ops::list_drives()
         }
-        if self.entry().is_none() {
-            self.selected = None
-        }
+        self.selected.retain_visible(&self.entries);
     }
     fn entry(&self) -> Option<&Entry> {
-        let p = self.selected.as_ref()?;
+        let p = self.selected.one()?;
         self.entries.iter().find(|e| &e.path == p)
     }
     fn sort(&mut self, col: SortCol) {
@@ -258,13 +288,23 @@ impl Explorer {
     fn sort_entries(&mut self) {
         let asc = self.sort_asc;
         let col = self.sort_col;
+        if col == SortCol::Name {
+            if asc {
+                self.entries
+                    .sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+            } else {
+                self.entries
+                    .sort_by_cached_key(|e| (!e.is_dir, std::cmp::Reverse(e.name.to_lowercase())));
+            }
+            return;
+        }
         self.entries.sort_by(|a, b| {
             let dir_ord = b.is_dir.cmp(&a.is_dir);
             if dir_ord != std::cmp::Ordering::Equal {
                 return dir_ord;
             }
             let ord = match col {
-                SortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortCol::Name => unreachable!(),
                 SortCol::Date => a.modified.cmp(&b.modified),
                 SortCol::Type => a.ext.cmp(&b.ext),
                 SortCol::Size => a.size.cmp(&b.size),
@@ -327,38 +367,127 @@ impl Explorer {
         }) {
             self.tabs[self.active].search.clear();
             self.refresh();
-            self.selected = Some(path.clone());
+            self.selected.replace(vec![path.clone()]);
             self.rename(path)
         }
     }
-    fn copy(&mut self, ctx: &Context, path: PathBuf, cut: bool) {
-        ctx.copy_text(path.display().to_string());
-        self.clip = Some((path, cut));
-    }
-    fn paste(&mut self) {
-        let (Some(dir), Some((src, cut))) = (self.dir(), self.clip.clone()) else {
-            return;
-        };
-        if cut && src.parent() == Some(dir) {
-            self.clip = None;
+    fn copy(&mut self, ctx: &Context, cut: bool) {
+        if self.pending.is_some() {
             return;
         }
-        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
-            self.error = self.tr("Недопустимое имя", "Invalid name").into();
+        let paths = self.selected.targets(&self.entries);
+        if paths.is_empty() {
             return;
-        };
-        let dst = fs_ops::unique_name(dir, name);
-        if self.report(if cut {
-            std::fs::rename(&src, &dst)
-        } else {
-            fs_ops::copy_recursive(&src, &dst)
-        }) {
-            if cut {
-                self.clip = None
+        }
+        let transfer = Transfer { paths, cut };
+        #[cfg(windows)]
+        {
+            let _ = ctx;
+            if !self.report(crate::shell::publish(&transfer)) {
+                return;
             }
-            self.selected = Some(dst);
-            self.refresh()
         }
+        #[cfg(not(windows))]
+        ctx.copy_text(transfer.text());
+        self.clip = Some(transfer);
+    }
+    fn can_paste(&self) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            crate::shell::has_files()
+        }
+        #[cfg(not(windows))]
+        {
+            self.clip.is_some()
+        }
+    }
+    fn paste(&mut self, ctx: &Context) {
+        if self.pending.is_some() {
+            return;
+        }
+        let Some(dir) = self.dir().map(Path::to_owned) else {
+            return;
+        };
+        #[cfg(windows)]
+        let transfer = match crate::shell::read() {
+            Ok(data) => data,
+            Err(e) => {
+                self.error = e.to_string();
+                return;
+            }
+        };
+        #[cfg(not(windows))]
+        let Some(transfer) = self.clip.clone() else {
+            return;
+        };
+        match crate::transfer::Pending::start(dir, transfer, ctx.clone()) {
+            Ok(job) => self.pending = Some(job),
+            Err(e) => self.error = e.to_string(),
+        }
+    }
+    fn check_transfer(&mut self, ctx: &Context) {
+        let Some(job) = self.pending.as_ref() else {
+            return;
+        };
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose)
+        }
+        if !job.thread.is_finished() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+        let job = self.pending.take().unwrap();
+        let Ok((transfer, created, errors)) = job.thread.join() else {
+            self.error = self.tr("Операция прервана", "Operation interrupted").into();
+            return;
+        };
+
+        self.error = errors.join("\n");
+        #[cfg(windows)]
+        if transfer.cut && job.sequence == clipboard_win::seq_num() {
+            if transfer.paths.is_empty() {
+                if let Ok(_guard) = clipboard_win::Clipboard::new() {
+                    let _ = clipboard_win::empty();
+                }
+            } else if let Err(e) = crate::shell::publish(&transfer) {
+                self.error = e.to_string()
+            }
+        }
+        if self.clip.as_ref().is_some_and(|clip| clip.cut) && transfer.cut {
+            self.clip = (!transfer.paths.is_empty()).then_some(transfer);
+        }
+        if self.dir() == Some(&job.dir) {
+            self.selected.replace(created);
+        }
+        self.refresh();
+    }
+    fn delete(&mut self, permanent: bool) {
+        let paths = self.selected.targets(&self.entries);
+        if !paths.is_empty() {
+            self.deleting = Some((paths, permanent || !cfg!(windows)))
+        }
+    }
+    fn properties(&mut self) {
+        #[cfg(windows)]
+        if let Some(p) = self.selected.one().map(PathBuf::as_path).or(self.dir()) {
+            self.report(crate::shell::properties(p));
+            return;
+        }
+        self.settings.info = true;
+        self.preview_open = false;
+    }
+    fn window(&mut self) {
+        let result = std::env::current_exe().and_then(|exe| {
+            let mut cmd = std::process::Command::new(exe);
+            if let Some(dir) = self.dir() {
+                cmd.arg(dir);
+            }
+            cmd.spawn().map(drop)
+        });
+        self.report(result);
     }
     fn edit_path(&mut self) {
         self.address = Some(
@@ -366,91 +495,176 @@ impl Explorer {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
         );
-        self.focus_address = true
+        self.focus_address = true;
+    }
+    fn toggle_preview(&mut self) {
+        self.preview_open = !self.preview_open;
+        self.settings.info = false;
     }
     fn shortcuts(&mut self, ctx: &Context) {
         if self.renaming.is_some() || self.deleting.is_some() || self.show_settings {
             return;
         }
-        let key = |k| ctx.input(|i| i.key_pressed(k));
-        let m = ctx.input(|i| {
-            i.events
-                .iter()
-                .find_map(|ev| match ev {
-                    Event::Key {
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } => Some(*modifiers),
-                    _ => None,
-                })
-                .unwrap_or(i.modifiers)
-        });
-        if m.command && key(Key::L) {
-            self.edit_path();
-            return;
-        }
-        if m.command && key(Key::F) {
-            self.focus_search = true;
-            return;
-        }
-        if ctx.memory(|m| m.has_focus(Id::new("search_field"))) || self.address.is_some() {
-            return;
-        }
+        let search = ctx.memory(|m| m.has_focus(Id::new("search_field")));
+        let editing = search || self.address.is_some();
         let events = ctx.input(|i| i.events.clone());
         for event in events {
             match event {
-                Event::Copy | Event::Cut => {
-                    if let Some(e) = self.entry() {
-                        self.copy(ctx, e.path.clone(), matches!(event, Event::Cut))
+                Event::Copy | Event::Cut if !editing => self.copy(ctx, matches!(event, Event::Cut)),
+                Event::Paste(value)
+                    if !editing
+                        && self.can_paste()
+                        && (cfg!(windows)
+                            || self
+                                .clip
+                                .as_ref()
+                                .is_some_and(|op| op.text().replace("\r\n", "\n") == value)) =>
+                {
+                    self.paste(ctx)
+                }
+                Event::PointerButton {
+                    button: PointerButton::Extra1,
+                    pressed: true,
+                    ..
+                } => self.history(-1),
+                Event::PointerButton {
+                    button: PointerButton::Extra2,
+                    pressed: true,
+                    ..
+                } => self.history(1),
+                Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers: m,
+                    repeat,
+                    ..
+                } => {
+                    use Key::*;
+                    if repeat
+                        && !matches!(
+                            key,
+                            ArrowDown | ArrowUp | ArrowLeft | ArrowRight | PageUp | PageDown
+                        )
+                    {
+                        continue;
+                    }
+                    match key {
+                        F11 => ctx.send_viewport_cmd(ViewportCommand::Fullscreen(
+                            !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
+                        )),
+                        T if m.command => self.new_tab(Location::Home),
+                        W if m.command => self.close_tab(self.active, ctx),
+                        Tab if m.command => self.switch(
+                            (self.active + if m.shift { self.tabs.len() - 1 } else { 1 })
+                                % self.tabs.len(),
+                        ),
+                        L if m.command => self.edit_path(),
+                        D if m.alt => self.edit_path(),
+                        F4 => self.edit_path(),
+                        F6 if search => {
+                            ctx.memory_mut(|m| m.surrender_focus(Id::new("search_field")))
+                        }
+                        F6 if self.address.is_none() => self.edit_path(),
+                        F3 | F6 => {
+                            self.address = None;
+                            self.focus_search = true;
+                        }
+                        F | E if m.command => {
+                            self.address = None;
+                            self.focus_search = true;
+                        }
+                        _ if editing => continue,
+                        N if m.command && m.shift => self.create(true),
+                        N if m.command => self.window(),
+                        A if m.command => self.selected.all(&self.entries, false),
+                        I if m.command => self.selected.all(&self.entries, true),
+                        D if m.command => self.delete(false),
+                        Delete => self.delete(m.shift),
+                        Escape => self.selected.clear(),
+                        F5 => {
+                            self.error.clear();
+                            self.refresh()
+                        }
+                        R if m.command => {
+                            self.error.clear();
+                            self.refresh()
+                        }
+                        ArrowLeft if m.alt => self.history(-1),
+                        ArrowRight if m.alt => self.history(1),
+                        ArrowUp if m.alt => self.up(),
+                        Backspace => self.history(-1),
+                        P if m.alt && m.shift => {
+                            self.settings.info = !self.settings.info;
+                            self.preview_open = false;
+                        }
+                        P if m.alt => self.toggle_preview(),
+                        Enter if m.alt => self.properties(),
+                        Enter => {
+                            if let Some(p) = self.selected.one().cloned() {
+                                self.open(p)
+                            }
+                        }
+                        F2 => {
+                            if let Some(p) = self.selected.one().cloned() {
+                                self.rename(p)
+                            }
+                        }
+                        Num1 | Num2 | Num3 | Num4 | Num5 | Num6 | Num7 | Num8 | Num9
+                            if m.command =>
+                        {
+                            let n = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9]
+                                .iter()
+                                .position(|k| *k == key)
+                                .unwrap();
+                            if m.shift {
+                                match n {
+                                    0..=3 => {
+                                        self.settings.view = ViewMode::Icons;
+                                        self.icon_size = [88., 60., 40., 24.][n]
+                                    }
+                                    4 => self.settings.view = ViewMode::List,
+                                    5 => self.settings.view = ViewMode::Details,
+                                    _ => {}
+                                }
+                            } else if n == 8 {
+                                self.switch(self.tabs.len() - 1)
+                            } else if n < self.tabs.len() {
+                                self.switch(n)
+                            }
+                        }
+                        Home | End | ArrowDown | ArrowUp | ArrowRight | ArrowLeft | PageDown
+                        | PageUp | Space
+                            if !self.entries.is_empty() =>
+                        {
+                            let index = self
+                                .entries
+                                .iter()
+                                .position(|e| Some(&e.path) == self.selected.focus.as_ref());
+                            let last = self.entries.len() - 1;
+                            let i = index.unwrap_or(0);
+                            let step = self.grid_cols;
+                            let next = match key {
+                                Home => 0,
+                                End => last,
+                                Space => {
+                                    self.selected.choose(&self.entries, i, true, false);
+                                    continue;
+                                }
+                                _ if index.is_none() => 0,
+                                ArrowUp => i.saturating_sub(step),
+                                ArrowDown => (i + step).min(last),
+                                ArrowLeft => i.saturating_sub(1),
+                                ArrowRight => (i + 1).min(last),
+                                PageUp => i.saturating_sub(self.page_size),
+                                _ => (i + self.page_size).min(last),
+                            };
+                            self.selected
+                                .move_to(&self.entries, next, m.command, m.shift);
+                        }
+                        _ => {}
                     }
                 }
-                Event::Paste(value)
-                    if self
-                        .clip
-                        .as_ref()
-                        .is_some_and(|(p, _)| p.to_string_lossy() == value) =>
-                {
-                    self.paste()
-                }
                 _ => {}
-            }
-        }
-        if m.command {
-            if key(Key::T) {
-                self.new_tab(Location::Home)
-            } else if key(Key::W) {
-                self.close_tab(self.active, ctx)
-            } else if key(Key::Tab) {
-                self.switch(
-                    (self.active + if m.shift { self.tabs.len() - 1 } else { 1 }) % self.tabs.len(),
-                )
-            } else if m.shift && key(Key::N) {
-                self.create(true)
-            }
-        } else if m.alt {
-            if key(Key::ArrowLeft) {
-                self.history(-1)
-            } else if key(Key::ArrowRight) {
-                self.history(1)
-            } else if key(Key::ArrowUp) {
-                self.up()
-            }
-        } else if key(Key::F5) {
-            self.error.clear();
-            self.refresh()
-        } else if key(Key::Backspace) {
-            self.history(-1)
-        } else if key(Key::Escape) {
-            self.selected = None
-        } else if let Some(e) = self.entry() {
-            let path = e.path.clone();
-            if key(Key::Enter) {
-                self.open(path)
-            } else if key(Key::Delete) {
-                self.deleting = Some(path)
-            } else if key(Key::F2) {
-                self.rename(path)
             }
         }
     }
@@ -460,14 +674,14 @@ impl Explorer {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.;
             let space = ui.available_width() - 85. - crate::caption::WIDTH;
-            let width = (space / self.tabs.len() as f32).clamp(116., 208.);
+            let width = (space / self.tabs.len() as f32).clamp(104., 179.);
             ScrollArea::horizontal()
                 .max_width(space)
                 .scroll_bar_visibility(scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .auto_shrink([true, true])
                 .show(ui, |ui| {
                     for (i, tab) in self.tabs.iter().enumerate() {
-                        let (r, res) = ui.allocate_exact_size(vec2(width, 33.), Sense::click());
+                        let (r, res) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
                         let active = self.active == i;
                         if active || res.hovered() {
                             ui.painter().rect_filled(
@@ -497,7 +711,7 @@ impl Explorer {
                             r.left_center() + vec2(17., 0.),
                             Align2::CENTER_CENTER,
                             c,
-                            FontId::new(18., FontFamily::Name("fluent".into())),
+                            FontId::new(16., FontFamily::Name("fluent".into())),
                             color,
                         );
                         let caption =
@@ -548,7 +762,7 @@ impl Explorer {
             if self.button(ui, '\u{e710}', self.tr("Новая вкладка", "New tab"), true) {
                 self.new_tab(Location::Home)
             }
-            crate::caption::controls(ui, p);
+            crate::caption::controls(ui, p.tabbar, p.hover, p.text);
         });
         if let Some(i) = close {
             self.close_tab(i, ui.ctx())
@@ -586,7 +800,7 @@ impl Explorer {
                 .inner_margin(Margin::symmetric(8., 3.));
             field.show(ui, |ui| {
                 ui.set_width(w - 16.);
-                ui.set_height(26.);
+                ui.set_height(21.);
                 if let Some(addr) = &mut self.address {
                     let mut output = TextEdit::singleline(addr)
                         .frame(false)
@@ -639,7 +853,7 @@ impl Explorer {
                             let title = self.title(&loc);
                             let size = ui
                                 .painter()
-                                .layout_no_wrap(title.clone(), FontId::proportional(14.), p.text)
+                                .layout_no_wrap(title.clone(), FontId::proportional(13.), p.text)
                                 .size()
                                 .x
                                 + 44.;
@@ -659,7 +873,7 @@ impl Explorer {
                         }
                     }
                     if ui
-                        .allocate_response(vec2(ui.available_width().max(0.), 25.), Sense::click())
+                        .allocate_response(vec2(ui.available_width().max(0.), 21.), Sense::click())
                         .on_hover_cursor(CursorIcon::Text)
                         .clicked()
                     {
@@ -669,7 +883,7 @@ impl Explorer {
             });
             field.show(ui, |ui| {
                 ui.set_width(search_width - 16.);
-                ui.set_height(26.);
+                ui.set_height(21.);
                 ui.label(self.glyph('\u{e721}').color(p.text_dim));
                 let hint = format!(
                     "{} {}",
@@ -720,61 +934,97 @@ impl Explorer {
         ui.checkbox(&mut self.settings.show_hidden, hidden);
         ui.checkbox(&mut self.settings.show_ext, ext);
         ui.checkbox(&mut self.settings.sidebar, sidebar);
-        ui.checkbox(&mut self.settings.info, info);
+        if ui.checkbox(&mut self.settings.info, info).changed() {
+            self.preview_open = false
+        }
+        if ui
+            .checkbox(
+                &mut self.preview_open,
+                if self.settings.lang == Lang::Ru {
+                    "Область предварительного просмотра"
+                } else {
+                    "Preview pane"
+                },
+            )
+            .changed()
+        {
+            self.settings.info = false
+        }
     }
     fn commands(&mut self, ui: &mut Ui) {
         let folder = self.dir().is_some();
-        let selected = self.entry().is_some();
+        let selected = self.selected.len() > 0;
         ui.horizontal(|ui| {
-            ui.set_height(36.);
+            ui.set_height(29.);
             ui.spacing_mut().item_spacing.x = 5.;
             ui.add_enabled_ui(folder, |ui| {
-                ui.menu_button(self.tr("⊕  Создать  ˅", "⊕  New  ˅"), |ui| {
-                    if ui.button(self.tr("Папку", "Folder")).clicked() {
-                        self.create(true);
-                        ui.close_menu()
-                    }
-                    if ui
-                        .button(self.tr("Текстовый документ", "Text document"))
-                        .clicked()
-                    {
-                        self.create(false);
-                        ui.close_menu()
-                    }
-                });
+                ui.menu_button(
+                    crate::fonts::label(self.tr("⊕  Создать  ˅", "⊕  New  ˅")),
+                    |ui| {
+                        if ui
+                            .button(crate::fonts::label(
+                                self.tr("\u{e8b7}   Папку", "\u{e8b7}   Folder"),
+                            ))
+                            .clicked()
+                        {
+                            self.create(true);
+                            ui.close_menu()
+                        }
+                        if ui
+                            .button(crate::fonts::label(self.tr(
+                                "\u{e907}   Текстовый документ",
+                                "\u{e907}   Text document",
+                            )))
+                            .clicked()
+                        {
+                            self.create(false);
+                            ui.close_menu()
+                        }
+                    },
+                );
             });
             ui.separator();
             for (c, label, cut) in [
-                ('\u{e8c6}', self.tr("Вырезать", "Cut"), true),
-                ('\u{e8c8}', self.tr("Копировать", "Copy"), false),
+                (
+                    '\u{e8c6}',
+                    self.tr("Вырезать (Ctrl+X)", "Cut (Ctrl+X)"),
+                    true,
+                ),
+                (
+                    '\u{e8c8}',
+                    self.tr("Копировать (Ctrl+C)", "Copy (Ctrl+C)"),
+                    false,
+                ),
             ] {
-                if self.button(ui, c, label, selected) {
-                    if let Some(path) = self.selected.clone() {
-                        self.copy(ui.ctx(), path, cut)
-                    }
+                if self.button(ui, c, label, selected && self.pending.is_none()) {
+                    self.copy(ui.ctx(), cut)
                 }
             }
             if self.button(
                 ui,
                 '\u{e77f}',
                 self.tr("Вставить", "Paste"),
-                folder && self.clip.is_some(),
+                folder && self.can_paste(),
             ) {
-                self.paste()
+                self.paste(ui.ctx())
             }
-            if self.button(ui, '\u{e8ac}', self.tr("Переименовать", "Rename"), selected)
-            {
-                if let Some(p) = self.selected.clone() {
+            if self.button(
+                ui,
+                '\u{e8ac}',
+                self.tr("Переименовать", "Rename"),
+                self.selected.len() == 1,
+            ) {
+                if let Some(p) = self.selected.one().cloned() {
                     self.rename(p)
                 }
             }
             if self.button(ui, '\u{e74d}', self.tr("Удалить", "Delete"), selected) {
-                self.deleting = self.selected.clone()
+                self.delete(false)
             }
             ui.separator();
             ui.add_enabled_ui(folder, |ui| {
                 ui.menu_button(
-                    self.tr("↕  Сортировка  ˅", "↕  Sort  ˅"),
+                    crate::fonts::label(self.tr("↕  Сортировка  ˅", "↕  Sort  ˅")),
                     |ui| {
                         for (col, name) in self.columns() {
                             if ui.selectable_label(self.sort_col == col, name).clicked() {
@@ -796,43 +1046,139 @@ impl Explorer {
                     },
                 );
             });
-            ui.menu_button(self.tr("☰  Вид  ˅", "☰  View  ˅"), |ui| {
-                for (mode, name) in [
-                    (ViewMode::Icons, self.tr("Крупные значки", "Large icons")),
-                    (ViewMode::List, self.tr("Список", "List")),
-                    (ViewMode::Details, self.tr("Таблица", "Details")),
-                ] {
+            ui.menu_button(
+                crate::fonts::label(self.tr("☰  Вид  ˅", "☰  View  ˅")),
+                |ui| {
+                    for (mode, name) in [
+                        (
+                            ViewMode::Icons,
+                            self.tr("\u{e80a}   Крупные значки", "\u{e80a}   Large icons"),
+                        ),
+                        (
+                            ViewMode::List,
+                            self.tr("\u{e913}   Список", "\u{e913}   List"),
+                        ),
+                        (
+                            ViewMode::Details,
+                            self.tr("\u{e8fd}   Таблица", "\u{e8fd}   Details"),
+                        ),
+                    ] {
+                        if ui
+                            .selectable_label(self.settings.view == mode, crate::fonts::label(name))
+                            .clicked()
+                        {
+                            self.settings.view = mode;
+                            ui.close_menu()
+                        }
+                    }
+                    ui.separator();
+                    self.options(ui);
+                    ui.separator();
+                    ui.menu_button(
+                        crate::fonts::label(
+                            self.tr("\u{e900}   Оформление", "\u{e900}   Appearance"),
+                        ),
+                        |ui| {
+                            ui.selectable_value(
+                                &mut self.settings.theme,
+                                Theme::Light,
+                                "Светлая / Light",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.theme,
+                                Theme::Dark,
+                                "Тёмная / Dark",
+                            );
+                            ui.separator();
+                            ui.selectable_value(&mut self.settings.lang, Lang::Ru, "Русский");
+                            ui.selectable_value(&mut self.settings.lang, Lang::En, "English");
+                        },
+                    );
+                },
+            );
+            ui.separator();
+            ui.menu_button(self.glyph('\u{e92b}'), |ui| {
+                if ui
+                    .button(crate::fonts::label(self.tr(
+                        "\u{e901}   Новое окно     Ctrl+N",
+                        "\u{e901}   New window     Ctrl+N",
+                    )))
+                    .clicked()
+                {
+                    self.window();
+                    ui.close_menu();
+                }
+                if folder {
                     if ui
-                        .selectable_label(self.settings.view == mode, name)
+                        .button(crate::fonts::label(self.tr(
+                            "\u{e902}   Выделить всё     Ctrl+A",
+                            "\u{e902}   Select all     Ctrl+A",
+                        )))
                         .clicked()
                     {
-                        self.settings.view = mode;
+                        self.selected.all(&self.entries, false);
                         ui.close_menu()
                     }
+                    if ui
+                        .button(crate::fonts::label(
+                            self.tr("\u{e904}   Снять выделение", "\u{e904}   Select none"),
+                        ))
+                        .clicked()
+                    {
+                        self.selected.clear();
+                        ui.close_menu()
+                    }
+                    if ui
+                        .button(crate::fonts::label(self.tr(
+                            "\u{e903}   Обратить выделение",
+                            "\u{e903}   Invert selection",
+                        )))
+                        .clicked()
+                    {
+                        self.selected.all(&self.entries, true);
+                        ui.close_menu()
+                    }
+                    ui.separator();
                 }
-                ui.separator();
-                self.options(ui)
-            });
-            ui.separator();
-            ui.menu_button(" ••• ", |ui| {
+
                 if let Some(dir) = self.dir().map(Path::to_owned) {
                     if ui
-                        .button(self.tr("Открыть в терминале", "Open in Terminal"))
+                        .button(crate::fonts::label(self.tr(
+                            "\u{e908}   Открыть в терминале",
+                            "\u{e908}   Open in Terminal",
+                        )))
                         .clicked()
                     {
                         self.report(fs_ops::open_terminal(&dir));
                         ui.close_menu()
                     }
-                    if ui.button(self.tr("Копировать путь", "Copy path")).clicked() {
-                        ui.ctx().copy_text(
-                            self.selected.as_ref().unwrap_or(&dir).display().to_string(),
-                        );
+                    if ui
+                        .button(crate::fonts::label(
+                            self.tr("\u{e909}   Копировать путь", "\u{e909}   Copy path"),
+                        ))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(if selected {
+                            self.paths_text()
+                        } else {
+                            dir.display().to_string()
+                        });
                         ui.close_menu()
                     }
                     ui.separator();
                 }
-                if ui.button(self.tr("Параметры", "Options")).clicked() {
-                    self.show_settings = true;
+                if ui
+                    .button(crate::fonts::label(
+                        self.tr("\u{e900}   Параметры", "\u{e900}   Options"),
+                    ))
+                    .clicked()
+                {
+                    #[cfg(windows)]
+                    self.report(crate::shell::options());
+                    #[cfg(not(windows))]
+                    {
+                        self.show_settings = true;
+                    }
                     ui.close_menu()
                 }
             });
@@ -844,10 +1190,11 @@ impl Explorer {
                 };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .selectable_label(self.settings.info, label)
+                        .selectable_label(self.settings.info, crate::fonts::label(label))
                         .on_hover_text(self.tr("Сведения", "Details"))
                         .clicked()
                     {
+                        self.preview_open = false;
                         self.settings.info = !self.settings.info
                     }
                 });
@@ -856,7 +1203,7 @@ impl Explorer {
     }
     fn nav_link(&mut self, ui: &mut Ui, loc: Location, icon: char, color: Color32, name: &str) {
         let active = self.current() == &loc;
-        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::click());
         let p = Palette::from_theme(self.settings.theme);
         if active || r.hovered() {
             ui.painter()
@@ -869,22 +1216,15 @@ impl Explorer {
                 p.accent,
             );
         }
-        ui.painter().text(
-            rect.left_center() + vec2(22., 0.),
-            Align2::CENTER_CENTER,
+        crate::fonts::colored_row(
+            ui.painter(),
+            rect.shrink2(vec2(10., 0.)),
             icon,
-            FontId::new(18., FontFamily::Name("fluent".into())),
+            name,
             color,
+            p.text,
+            13.,
         );
-        ui.painter()
-            .with_clip_rect(rect.intersect(ui.clip_rect()))
-            .text(
-                rect.left_center() + vec2(39., 0.),
-                Align2::LEFT_CENTER,
-                name,
-                FontId::proportional(14.),
-                p.text,
-            );
         if r.clicked() {
             self.navigate(loc)
         } else if r.middle_clicked() {
@@ -943,7 +1283,7 @@ impl Explorer {
                 .default_open(true)
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(10., 8.);
+                        ui.spacing_mut().item_spacing = vec2(5., 4.);
                         for (en, ru, c, color) in FOLDERS {
                             let name = self.tr(ru, en);
                             if !matches(name) {
@@ -951,7 +1291,7 @@ impl Explorer {
                             }
                             if let Some(path) = self.folders.get(en).cloned() {
                                 let (rect, r) =
-                                    ui.allocate_exact_size(vec2(180., 62.), Sense::click());
+                                    ui.allocate_exact_size(vec2(165., 48.), Sense::click());
                                 if r.hovered() {
                                     ui.painter().rect_filled(rect, 6., p.hover);
                                 }
@@ -977,7 +1317,7 @@ impl Explorer {
                                     pos + vec2(34., 0.),
                                     Align2::LEFT_CENTER,
                                     name,
-                                    FontId::proportional(14.),
+                                    FontId::proportional(13.),
                                     p.text,
                                 );
                                 if r.clicked() {
@@ -1030,11 +1370,11 @@ impl Explorer {
                                 ui.painter().rect_filled(r, 5., p.hover);
                             }
                             let x = r.left() + 10.;
-                            ui.painter().text(
-                                pos2(x, r.top() + 15.),
-                                Align2::LEFT_CENTER,
-                                title,
-                                FontId::proportional(14.),
+                            crate::fonts::row(
+                                ui.painter(),
+                                Rect::from_min_size(pos2(x, r.top() + 2.), vec2(228., 26.)),
+                                '\u{eda2}',
+                                &title,
                                 p.text,
                             );
                             if d.total > 0 {
@@ -1083,39 +1423,86 @@ impl Explorer {
             s
         }
     }
+    fn paths_text(&self) -> String {
+        self.selected
+            .targets(&self.entries)
+            .iter()
+            .map(|p| format!("\"{}\"", p.display()))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    }
     fn menu(&mut self, ui: &mut Ui, e: &Entry) {
-        if ui.button(self.tr("Открыть", "Open")).clicked() {
+        if self.selected.len() == 1
+            && ui
+                .button(crate::fonts::label(
+                    self.tr("\u{e906}   Открыть", "\u{e906}   Open"),
+                ))
+                .clicked()
+        {
             self.open(e.path.clone());
             ui.close_menu()
         }
-        if e.is_dir
+        if self.selected.len() == 1
+            && e.is_dir
             && ui
-                .button(self.tr("Открыть в новой вкладке", "Open in new tab"))
+                .button(crate::fonts::label(self.tr(
+                    "\u{e901}   Открыть в новой вкладке",
+                    "\u{e901}   Open in new tab",
+                )))
                 .clicked()
         {
             self.new_tab(Location::Folder(e.path.clone()));
             ui.close_menu()
         }
-        ui.separator();
+        if self.selected.len() == 1 {
+            ui.separator();
+        }
         for (cut, name) in [
-            (true, self.tr("Вырезать", "Cut")),
-            (false, self.tr("Копировать", "Copy")),
+            (true, self.tr("\u{e8c6}   Вырезать", "\u{e8c6}   Cut")),
+            (false, self.tr("\u{e8c8}   Копировать", "\u{e8c8}   Copy")),
         ] {
-            if ui.button(name).clicked() {
-                self.copy(ui.ctx(), e.path.clone(), cut);
+            if ui.button(crate::fonts::label(name)).clicked() {
+                self.copy(ui.ctx(), cut);
                 ui.close_menu()
             }
         }
-        if ui.button(self.tr("Копировать путь", "Copy path")).clicked() {
-            ui.ctx().copy_text(e.path.display().to_string());
+        if ui
+            .button(crate::fonts::label(
+                self.tr("\u{e909}   Копировать путь", "\u{e909}   Copy path"),
+            ))
+            .clicked()
+        {
+            ui.ctx().copy_text(self.paths_text());
             ui.close_menu()
         }
-        if ui.button(self.tr("Переименовать", "Rename")).clicked() {
+        if self.selected.len() == 1
+            && ui
+                .button(crate::fonts::label(
+                    self.tr("\u{e8ac}   Переименовать", "\u{e8ac}   Rename"),
+                ))
+                .clicked()
+        {
             self.rename(e.path.clone());
             ui.close_menu()
         }
-        if ui.button(self.tr("Удалить", "Delete")).clicked() {
-            self.deleting = Some(e.path.clone());
+        if ui
+            .button(crate::fonts::label(
+                self.tr("\u{e74d}   Удалить", "\u{e74d}   Delete"),
+            ))
+            .clicked()
+        {
+            self.delete(false);
+            ui.close_menu()
+        }
+        if self.selected.len() == 1
+            && ui
+                .button(crate::fonts::label(self.tr(
+                    "\u{e905}   Свойства    Alt+Enter",
+                    "\u{e905}   Properties    Alt+Enter",
+                )))
+                .clicked()
+        {
+            self.properties();
             ui.close_menu()
         }
     }
@@ -1144,7 +1531,7 @@ impl Explorer {
                     } else {
                         "  ↓"
                     };
-                    let (r, res) = ui.allocate_exact_size(vec2(width, 31.), Sense::click());
+                    let (r, res) = ui.allocate_exact_size(vec2(width, 24.), Sense::click());
                     if res.hovered() {
                         ui.painter().rect_filled(r, 3., p.hover);
                     }
@@ -1169,6 +1556,55 @@ impl Explorer {
             });
             ui.separator();
         }
+        let background = ui.interact(
+            ui.available_rect_before_wrap(),
+            ui.id().with("background"),
+            Sense::click(),
+        );
+        if background.clicked() || background.secondary_clicked() {
+            self.selected.clear()
+        }
+        background.context_menu(|ui| {
+            if ui
+                .button(crate::fonts::label(
+                    self.tr("\u{e72c}   Обновить     F5", "\u{e72c}   Refresh     F5"),
+                ))
+                .clicked()
+            {
+                self.refresh();
+                ui.close_menu()
+            }
+            if ui
+                .button(crate::fonts::label(
+                    self.tr("\u{e920}   Создать папку", "\u{e920}   New folder"),
+                ))
+                .clicked()
+            {
+                self.create(true);
+                ui.close_menu()
+            }
+            if ui
+                .add_enabled(
+                    self.can_paste(),
+                    Button::new(crate::fonts::label(
+                        self.tr("\u{e77f}   Вставить", "\u{e77f}   Paste"),
+                    )),
+                )
+                .clicked()
+            {
+                self.paste(ui.ctx());
+                ui.close_menu()
+            }
+            if ui
+                .button(crate::fonts::label(
+                    self.tr("\u{e905}   Свойства", "\u{e905}   Properties"),
+                ))
+                .clicked()
+            {
+                self.properties();
+                ui.close_menu()
+            }
+        });
         if self.entries.is_empty() {
             ui.add_space(24.);
             ui.vertical_centered(|ui| {
@@ -1183,139 +1619,179 @@ impl Explorer {
             return;
         }
         let cols = match mode {
-            ViewMode::Icons => (w / 105.) as usize,
+            ViewMode::Icons => (w / (self.icon_size + 46.).max(84.)) as usize,
             ViewMode::List => (w / 230.) as usize,
             _ => 1,
         }
         .max(1);
         let h = if icons {
-            86.
+            self.icon_size + 34.
         } else if self.settings.compact {
-            21.
+            20.
         } else {
-            30.
+            27.
         };
         let mut open = None;
         let mut menu = None;
-        ScrollArea::vertical()
-            .id_salt((self.active, self.dir(), &self.tabs[self.active].search))
-            .show_rows(ui, h, self.entries.len().div_ceil(cols), |ui, rows| {
-                for row in rows {
-                    ui.horizontal(|ui| {
-                        for e in self.entries.iter().skip(row * cols).take(cols) {
-                            let (r, res) =
-                                ui.allocate_exact_size(vec2(w / cols as f32, h), Sense::click());
-                            let active = self.selected.as_ref() == Some(&e.path);
-                            if active || res.hovered() {
-                                ui.painter().rect_filled(
-                                    r,
-                                    4.,
-                                    if active { p.select } else { p.hover },
-                                );
-                            }
-                            let at = if icons {
-                                r.center_top() + vec2(0., 29.)
-                            } else {
-                                r.left_center() + vec2(17., 0.)
-                            };
-                            let size = if icons { 42. } else { 17. };
-                            let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-                            if let Some(tex) = self.icons.get(ui.ctx(), &e.path, e.is_dir) {
-                                painter.image(
-                                    tex.id(),
-                                    Rect::from_center_size(at, vec2(size, size)),
-                                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                                    Color32::WHITE,
-                                );
-                            } else {
-                                painter.rect_filled(
-                                    Rect::from_center_size(
-                                        at,
-                                        if e.is_dir {
-                                            vec2(size, size * 0.7)
-                                        } else {
-                                            vec2(size * 0.7, size)
-                                        },
-                                    ),
-                                    2.,
-                                    if e.is_dir {
-                                        Color32::from_rgb(255, 196, 56)
-                                    } else {
-                                        p.accent
-                                    },
-                                );
-                            }
-                            let color = if e.is_hidden { p.text_dim } else { p.text };
-                            let name = self.display_name(e);
-                            if icons {
-                                painter.text(
-                                    r.center_bottom() - vec2(0., 18.),
-                                    Align2::CENTER_CENTER,
-                                    name,
-                                    FontId::proportional(13.),
-                                    color,
-                                );
-                            } else {
-                                let values = [
-                                    name,
-                                    fs_ops::fmt_date(e.modified),
-                                    if e.is_dir {
-                                        self.tr("Папка", "Folder").into()
-                                    } else {
-                                        e.ext.clone()
-                                    },
-                                    if e.is_dir {
-                                        String::new()
-                                    } else {
-                                        self.size(e.size)
-                                    },
-                                ];
-                                let mut x = r.left();
-                                for (i, value) in values.into_iter().enumerate() {
-                                    if i > 0 && mode != ViewMode::Details {
-                                        break;
-                                    }
-                                    let width = if mode == ViewMode::List {
-                                        r.width()
-                                    } else {
-                                        widths[i]
-                                    };
-                                    if width == 0. {
-                                        continue;
-                                    }
-                                    let cell =
-                                        Rect::from_min_size(pos2(x, r.top()), vec2(width, h));
-                                    painter
-                                        .with_clip_rect(
-                                            painter
-                                                .clip_rect()
-                                                .intersect(cell.shrink2(vec2(3., 0.))),
-                                        )
-                                        .text(
-                                            cell.left_center()
-                                                + vec2(if i == 0 { 34. } else { 9. }, 0.),
-                                            Align2::LEFT_CENTER,
-                                            value,
-                                            FontId::proportional(14.),
-                                            if i == 0 { color } else { p.text_dim },
-                                        );
-                                    x += width;
-                                }
-                            }
-                            if res.clicked() || res.secondary_clicked() {
-                                self.selected = Some(e.path.clone())
-                            }
-                            if res.double_clicked() || self.settings.single_click && res.clicked() {
-                                open = Some(e.path.clone())
-                            }
-                            if res.secondary_clicked() || res.context_menu_opened() {
-                                menu = Some((res.clone(), e.clone()))
-                            }
-                            res.on_hover_text(&e.name);
+        let mut new_tab = None;
+        self.grid_cols = cols;
+        self.page_size = ((ui.available_height() / (h + 2.)).floor() as usize).max(1) * cols;
+        let reveal = std::mem::take(&mut self.selected.reveal);
+        let mut scroll = ScrollArea::vertical().id_salt((
+            self.active,
+            self.dir(),
+            &self.tabs[self.active].search,
+        ));
+        if reveal {
+            if let Some(i) = self
+                .entries
+                .iter()
+                .position(|e| Some(&e.path) == self.selected.focus.as_ref())
+            {
+                let id = ui.make_persistent_id(Id::new((
+                    self.active,
+                    self.dir(),
+                    &self.tabs[self.active].search,
+                )));
+                let offset = scroll_area::State::load(ui.ctx(), id)
+                    .unwrap_or_default()
+                    .offset
+                    .y;
+                let top = (i / cols) as f32 * (h + 2.);
+                let bottom = top + h + 2. - ui.available_height();
+                scroll = scroll.vertical_scroll_offset(offset.min(top).max(bottom).max(0.));
+            }
+        }
+        scroll.show_rows(ui, h, self.entries.len().div_ceil(cols), |ui, rows| {
+            for row in rows {
+                ui.horizontal(|ui| {
+                    for (index, e) in self.entries.iter().enumerate().skip(row * cols).take(cols) {
+                        let (r, res) =
+                            ui.allocate_exact_size(vec2(w / cols as f32, h), Sense::click());
+                        let active = self.selected.contains(&e.path);
+                        if active || res.hovered() {
+                            ui.painter().rect_filled(
+                                r,
+                                4.,
+                                if active { p.select } else { p.hover },
+                            );
                         }
-                    });
-                }
-            });
+                        let at = if icons {
+                            r.center_top() + vec2(0., self.icon_size * 0.5 + 5.)
+                        } else {
+                            r.left_center() + vec2(17., 0.)
+                        };
+                        let size = if icons { self.icon_size } else { 16. };
+                        let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+                        if let Some(tex) = self.icons.get(ui.ctx(), &e.path, e.is_dir) {
+                            painter.image(
+                                tex.id(),
+                                Rect::from_center_size(at, vec2(size, size)),
+                                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            let (glyph, color) = match e.ext.as_str() {
+                                _ if e.is_dir => ('\u{e8b7}', Color32::from_rgb(235, 164, 32)),
+                                "JPG" | "JPEG" | "PNG" | "WEBP" | "GIF" => ('\u{eb9f}', p.accent),
+                                "MP4" | "MKV" => ('\u{e714}', p.accent),
+                                "MP3" | "FLAC" => ('\u{e8d6}', p.accent),
+                                _ => ('\u{e907}', p.text_dim),
+                            };
+                            painter.text(
+                                at,
+                                Align2::CENTER_CENTER,
+                                glyph,
+                                FontId::new(size, FontFamily::Name("fluent".into())),
+                                color,
+                            );
+                        }
+                        let color = if e.is_hidden { p.text_dim } else { p.text };
+                        let name = self.display_name(e);
+                        if icons {
+                            painter.text(
+                                r.center_bottom() - vec2(0., 18.),
+                                Align2::CENTER_CENTER,
+                                name,
+                                FontId::proportional(13.),
+                                color,
+                            );
+                        } else {
+                            let values = [
+                                name,
+                                fs_ops::fmt_date(e.modified),
+                                if e.is_dir {
+                                    self.tr("Папка", "Folder").into()
+                                } else {
+                                    e.ext.clone()
+                                },
+                                if e.is_dir {
+                                    String::new()
+                                } else {
+                                    self.size(e.size)
+                                },
+                            ];
+                            let mut x = r.left();
+                            for (i, value) in values.into_iter().enumerate() {
+                                if i > 0 && mode != ViewMode::Details {
+                                    break;
+                                }
+                                let width = if mode == ViewMode::List {
+                                    r.width()
+                                } else {
+                                    widths[i]
+                                };
+                                if width == 0. {
+                                    continue;
+                                }
+                                let cell = Rect::from_min_size(pos2(x, r.top()), vec2(width, h));
+                                painter
+                                    .with_clip_rect(
+                                        painter.clip_rect().intersect(cell.shrink2(vec2(3., 0.))),
+                                    )
+                                    .text(
+                                        cell.left_center()
+                                            + vec2(if i == 0 { 34. } else { 9. }, 0.),
+                                        Align2::LEFT_CENTER,
+                                        value,
+                                        FontId::proportional(13.),
+                                        if i == 0 { color } else { p.text_dim },
+                                    );
+                                x += width;
+                            }
+                        }
+                        let mods = ui.input(|i| i.modifiers);
+                        if res.clicked() {
+                            self.selected
+                                .choose(&self.entries, index, mods.command, mods.shift);
+                        }
+                        if res.secondary_clicked() && !active {
+                            self.selected.choose(&self.entries, index, false, false);
+                        }
+                        if self.selected.focus.as_ref() == Some(&e.path) {
+                            painter.rect_stroke(r, 2., Stroke::new(1_f32, p.select_border));
+                        }
+                        if !mods.command
+                            && !mods.shift
+                            && (res.double_clicked() || self.settings.single_click && res.clicked())
+                        {
+                            open = Some(e.path.clone())
+                        }
+                        if res.middle_clicked() && e.is_dir {
+                            new_tab = Some(e.path.clone())
+                        }
+                        if res.secondary_clicked() || res.context_menu_opened() {
+                            menu = Some((res.clone(), e.clone()))
+                        }
+                        res.on_hover_text(&e.name);
+                    }
+                });
+            }
+        });
+        if let Some(path) = new_tab {
+            self.new_tab(Location::Folder(path));
+            return;
+        }
         if let Some((r, e)) = menu {
             r.context_menu(|ui| self.menu(ui, &e));
         }
@@ -1365,7 +1841,8 @@ impl Explorer {
                             && self.report(fs_ops::rename(&path, &self.rename_buf))
                         {
                             self.renaming = None;
-                            self.selected = Some(path.with_file_name(&self.rename_buf));
+                            self.selected
+                                .replace(vec![path.with_file_name(&self.rename_buf)]);
                             self.refresh()
                         }
                         if esc || ui.button(self.tr("Отмена", "Cancel")).clicked() {
@@ -1374,26 +1851,39 @@ impl Explorer {
                         }
                     });
                 });
-        } else if let Some(path) = self.deleting.clone() {
-            let prompt = if cfg!(windows) {
+        } else if let Some((paths, permanent)) = self.deleting.as_ref() {
+            let prompt = if !permanent {
                 self.tr("Переместить в корзину?", "Move to Recycle Bin?")
             } else {
                 self.tr("Удалить безвозвратно?", "Permanently delete?")
+            };
+            let label = if paths.len() == 1 {
+                paths[0].display().to_string()
+            } else {
+                format!("{}: {}", self.tr("Выбрано", "Selected"), paths.len())
             };
             Window::new(prompt)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(path.display().to_string());
+                    ui.label(label);
                     ui.horizontal(|ui| {
                         if ui.button(self.tr("Отмена", "Cancel")).clicked() || esc {
                             self.deleting = None
                         }
                         if ui.button(self.tr("Удалить", "Delete")).clicked() {
-                            self.deleting = None;
-                            if self.report(fs_ops::remove_path(&path)) {
-                                self.refresh()
+                            if let Some((paths, permanent)) = self.deleting.take() {
+                                self.error = paths
+                                    .iter()
+                                    .filter_map(|p| {
+                                        fs_ops::remove_path(p, permanent)
+                                            .err()
+                                            .map(|e| format!("{} — {e}", p.display()))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                self.refresh();
                             }
                         }
                     });
@@ -1437,9 +1927,55 @@ impl Explorer {
 }
 impl eframe::App for Explorer {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.check_transfer(ctx);
         let old = self.settings.clone();
+        #[cfg(windows)]
+        if ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|ev| matches!(ev, Event::WindowFocused(true)))
+        }) {
+            let flags = crate::shell::flags();
+            let changed = flags ^ self.shell_flags;
+            if changed & 1 != 0 {
+                self.settings.show_hidden = flags & 1 != 0
+            }
+            if changed & 2 != 0 {
+                self.settings.show_ext = flags & 2 != 0
+            }
+            if changed & 32 != 0 {
+                self.settings.single_click = flags & 32 == 0
+            }
+            self.shell_flags = flags;
+        }
+        if self.dir().is_some()
+            && ctx.input(|i| i.modifiers.ctrl && i.raw_scroll_delta.y != 0.)
+            && !self.show_settings
+            && self.deleting.is_none()
+            && self.renaming.is_none()
+        {
+            let up = ctx.input(|i| i.raw_scroll_delta.y > 0.);
+            match (self.settings.view, up) {
+                (ViewMode::Icons, false) if self.icon_size <= 24. => {
+                    self.settings.view = ViewMode::List
+                }
+                (ViewMode::Icons, _) => {
+                    self.icon_size = (self.icon_size + if up { 12. } else { -12. }).clamp(24., 100.)
+                }
+                (ViewMode::List, true) => {
+                    self.settings.view = ViewMode::Icons;
+                    self.icon_size = 24.
+                }
+                (_, true) => self.settings.view = ViewMode::List,
+                (_, false) => self.settings.view = ViewMode::Details,
+            }
+        }
         let p = Palette::from_theme(old.theme);
-        theme::apply(ctx, p, old.theme);
+        if ctx.style().visuals.panel_fill != p.bg
+            || ctx.style().visuals.override_text_color != Some(p.text)
+        {
+            theme::apply(ctx, p, old.theme)
+        }
         self.shortcuts(ctx);
         let enabled = self.deleting.is_none() && self.renaming.is_none() && !self.show_settings;
         let frame = |color, x, y| {
@@ -1450,7 +1986,7 @@ impl eframe::App for Explorer {
         TopBottomPanel::top("tabs")
             .frame(Frame::none().fill(p.tabbar).inner_margin(Margin {
                 left: 7.,
-                top: 6.,
+                top: 4.,
                 ..Default::default()
             }))
             .show(ctx, |ui| {
@@ -1460,7 +1996,7 @@ impl eframe::App for Explorer {
                 self.tabs(ui, p)
             });
         TopBottomPanel::top("nav")
-            .frame(frame(p.ribbon, 9., 7.))
+            .frame(frame(p.ribbon, 8., 5.))
             .show(ctx, |ui| {
                 if !enabled {
                     ui.disable()
@@ -1468,7 +2004,7 @@ impl eframe::App for Explorer {
                 self.navigation(ui, p)
             });
         TopBottomPanel::top("commands")
-            .frame(frame(p.bg, 10., 4.))
+            .frame(frame(p.bg, 8., 2.))
             .show(ctx, |ui| {
                 if !enabled {
                     ui.disable()
@@ -1476,13 +2012,20 @@ impl eframe::App for Explorer {
                 self.commands(ui)
             });
         TopBottomPanel::bottom("status")
-            .frame(frame(p.status, 12., 4.))
+            .frame(frame(p.status, 10., 1.))
             .show(ctx, |ui| {
                 if !enabled {
                     ui.disable()
                 }
                 ui.horizontal(|ui| {
-                    if !self.error.is_empty() {
+                    if let Some(job) = &self.pending {
+                        ui.weak(format!(
+                            "{}  {} / {}",
+                            self.tr("Обработка", "Processing"),
+                            job.completed.load(std::sync::atomic::Ordering::Relaxed),
+                            job.count
+                        ));
+                    } else if !self.error.is_empty() {
                         if ui.small_button("×").clicked() {
                             self.error.clear()
                         }
@@ -1516,28 +2059,44 @@ impl eframe::App for Explorer {
                             _ => self.entries.len(),
                         };
                         ui.weak(format!("{}: {count}", self.tr("Элементов", "Items")));
-                        if let Some(e) = self.entry() {
+                        if self.selected.len() > 0 {
                             ui.separator();
-                            ui.weak(self.tr("Выбран 1 элемент", "1 selected"));
-                            if !e.is_dir {
-                                ui.weak(self.size(e.size));
+                            ui.weak(format!(
+                                "{}: {}",
+                                self.tr("Выбрано", "Selected"),
+                                self.selected.len()
+                            ));
+                            let bytes = self
+                                .entries
+                                .iter()
+                                .filter(|e| self.selected.contains(&e.path))
+                                .map(|e| e.size)
+                                .sum::<u64>();
+                            if bytes > 0 {
+                                ui.weak(self.size(bytes));
                             }
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if self.button(ui, '\u{e80a}', self.tr("Значки", "Icons"), true) {
                                 self.settings.view = ViewMode::Icons
                             }
-                            if self.button(ui, '\u{e8fd}', self.tr("Таблица", "Details"), true)
-                            {
+                            if self.button(
+                                ui,
+                                '\u{e8fd}',
+                                self.tr("\u{e8fd}   Таблица", "\u{e8fd}   Details"),
+                                true,
+                            ) {
                                 self.settings.view = ViewMode::Details
                             }
                         });
                     }
                 });
             });
-        if self.settings.sidebar && (!self.settings.info || ctx.screen_rect().width() >= 860.) {
+        if self.settings.sidebar
+            && (!(self.settings.info || self.preview_open) || ctx.screen_rect().width() >= 860.)
+        {
             SidePanel::left("sidebar")
-                .default_width(195.)
+                .default_width(173.)
                 .width_range(140. ..=300.)
                 .frame(frame(p.sidebar, 6., 8.))
                 .show(ctx, |ui| {
@@ -1547,7 +2106,26 @@ impl eframe::App for Explorer {
                     self.sidebar(ui, p)
                 });
         }
-        if self.settings.info {
+        if !self.preview_open || self.selected.len() != 1 {
+            self.preview = None
+        }
+        if self.preview_open {
+            SidePanel::right("preview")
+                .default_width(248.)
+                .width_range(155. ..=365.)
+                .frame(frame(p.bg, 10., 10.))
+                .show(ctx, |ui| {
+                    let empty = self.tr(
+                        "Предварительный просмотр недоступен",
+                        "No preview available",
+                    );
+                    if let Some(e) = self.entry().cloned() {
+                        Preview::show(&mut self.preview, &e, ui, empty)
+                    } else {
+                        ui.weak(self.tr("Выберите файл для просмотра", "Select a file to preview"));
+                    }
+                });
+        } else if self.settings.info {
             SidePanel::right("info")
                 .default_width(220.)
                 .width_range(165. ..=265.)
@@ -1555,7 +2133,13 @@ impl eframe::App for Explorer {
                 .show(ctx, |ui| {
                     ui.heading(self.tr("Сведения", "Details"));
                     ui.separator();
-                    if let Some(e) = self.entry() {
+                    if self.selected.len() > 1 {
+                        ui.label(format!(
+                            "{}: {}",
+                            self.tr("Выбрано", "Selected"),
+                            self.selected.len()
+                        ));
+                    } else if let Some(e) = self.entry() {
                         ui.strong(&e.name);
                         ui.label(e.path.display().to_string());
                         ui.weak(fs_ops::fmt_date(e.modified));
@@ -1569,7 +2153,7 @@ impl eframe::App for Explorer {
                 });
         }
         CentralPanel::default()
-            .frame(frame(p.bg, 10., 4.))
+            .frame(frame(p.bg, 8., 2.))
             .show(ctx, |ui| {
                 if !enabled {
                     ui.disable()

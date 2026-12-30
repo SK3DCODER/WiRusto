@@ -1,9 +1,12 @@
+use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::OsStr;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 
+#[cfg(windows)]
 #[repr(C)]
 struct IconInfo {
     f_icon: i32,
@@ -13,6 +16,7 @@ struct IconInfo {
     hbm_color: isize,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct BitmapInfoHeader {
     bi_size: u32,
@@ -28,12 +32,14 @@ struct BitmapInfoHeader {
     bi_clr_important: u32,
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct BitmapInfo {
     header: BitmapInfoHeader,
     colors: [u32; 1],
 }
 
+#[cfg(windows)]
 #[link(name = "shell32")]
 extern "system" {
     fn ExtractIconExW(
@@ -45,6 +51,7 @@ extern "system" {
     ) -> u32;
 }
 
+#[cfg(windows)]
 #[link(name = "user32")]
 extern "system" {
     fn GetIconInfo(hicon: isize, piconinfo: *mut IconInfo) -> i32;
@@ -53,6 +60,7 @@ extern "system" {
     fn ReleaseDC(hwnd: isize, hdc: isize) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "gdi32")]
 extern "system" {
     fn GetDIBits(
@@ -73,13 +81,18 @@ pub struct IconCache {
 
 impl IconCache {
     pub fn new() -> Self {
-        Self { map: HashMap::new() }
+        Self {
+            map: HashMap::new(),
+        }
     }
 
     pub fn get(&mut self, ctx: &Context, exe_path: Option<&Path>) -> Option<&TextureHandle> {
         let path = exe_path?;
         let key = path.to_string_lossy().to_lowercase();
         if !self.map.contains_key(&key) {
+            if self.map.len() >= 192 {
+                self.map.clear();
+            }
             let tex = extract_icon_rgba(path, 16).map(|rgba| {
                 let img = ColorImage::from_rgba_unmultiplied([16, 16], &rgba);
                 ctx.load_texture(format!("ico:{key}"), img, TextureOptions::NEAREST)
@@ -90,6 +103,7 @@ impl IconCache {
     }
 }
 
+#[cfg(windows)]
 fn extract_icon_rgba(path: &Path, size: usize) -> Option<Vec<u8>> {
     let wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
     let mut small: isize = 0;
@@ -98,12 +112,22 @@ fn extract_icon_rgba(path: &Path, size: usize) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut info = IconInfo { f_icon: 0, x_hotspot: 0, y_hotspot: 0, hbm_mask: 0, hbm_color: 0 };
+    let mut info = IconInfo {
+        f_icon: 0,
+        x_hotspot: 0,
+        y_hotspot: 0,
+        hbm_mask: 0,
+        hbm_color: 0,
+    };
     let ok = unsafe { GetIconInfo(small, &mut info) };
     if ok == 0 || info.hbm_color == 0 {
         unsafe {
-            if info.hbm_mask != 0 { DeleteObject(info.hbm_mask); }
-            if info.hbm_color != 0 { DeleteObject(info.hbm_color); }
+            if info.hbm_mask != 0 {
+                DeleteObject(info.hbm_mask);
+            }
+            if info.hbm_color != 0 {
+                DeleteObject(info.hbm_color);
+            }
             DestroyIcon(small);
         }
         return None;
@@ -128,10 +152,22 @@ fn extract_icon_rgba(path: &Path, size: usize) -> Option<Vec<u8>> {
 
     let mut buf = vec![0u8; size * size * 4];
     let hdc = unsafe { GetDC(0) };
-    let lines = unsafe { GetDIBits(hdc, info.hbm_color, 0, size as u32, buf.as_mut_ptr(), &mut bi, 0) };
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            info.hbm_color,
+            0,
+            size as u32,
+            buf.as_mut_ptr(),
+            &mut bi,
+            0,
+        )
+    };
     unsafe {
         ReleaseDC(0, hdc);
-        if info.hbm_mask != 0 { DeleteObject(info.hbm_mask); }
+        if info.hbm_mask != 0 {
+            DeleteObject(info.hbm_mask);
+        }
         DeleteObject(info.hbm_color);
         DestroyIcon(small);
     }
@@ -155,4 +191,8 @@ fn extract_icon_rgba(path: &Path, size: usize) -> Option<Vec<u8>> {
         }
     }
     Some(buf)
+}
+#[cfg(not(windows))]
+fn extract_icon_rgba(_: &Path, _: usize) -> Option<Vec<u8>> {
+    None
 }

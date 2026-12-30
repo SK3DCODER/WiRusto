@@ -245,23 +245,42 @@ fn copy_item(src: &Path, dst: &Path) -> std::io::Result<()> {
             copy_item(&item.path(), &dst.join(item.file_name()))?;
         }
     } else if meta.is_file() {
-        let mut input = fs::File::open(src)?;
-        let mut output = fs::File::create_new(dst)?;
-        std::io::copy(&mut input, &mut output)?;
-        output.set_permissions(meta.permissions())?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            extern "system" {
+                fn CopyFileW(src: *const u16, dst: *const u16, fail_if_exists: i32) -> i32;
+            }
+            let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+            let (from, to) = (wide(src), wide(dst));
+            // Copy alternate data streams and attributes without overwriting an existing path.
+            if unsafe { CopyFileW(from.as_ptr(), to.as_ptr(), 1) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let mut input = fs::File::open(src)?;
+            let mut output = fs::File::create_new(dst)?;
+            std::io::copy(&mut input, &mut output)?;
+            output.set_permissions(meta.permissions())?;
+        }
     } else {
         return Err(std::io::ErrorKind::Unsupported.into());
     }
     Ok(())
 }
 
-pub fn remove_path(p: &Path) -> std::io::Result<()> {
+pub fn remove_path(p: &Path, permanent: bool) -> std::io::Result<()> {
     if p.file_name().is_none() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     #[cfg(windows)]
-    return trash::delete(p).map_err(std::io::Error::other);
+    if !permanent {
+        return trash::delete(p).map_err(std::io::Error::other);
+    }
     #[cfg(not(windows))]
+    let _ = permanent;
     if p.symlink_metadata()?.is_dir() {
         fs::remove_dir_all(p)
     } else {
@@ -349,7 +368,7 @@ mod tests {
     }
     #[test]
     fn refuse_non_item_paths() {
-        assert!(remove_path(Path::new("")).is_err());
+        assert!(remove_path(Path::new(""), true).is_err());
     }
     #[cfg(unix)]
     #[test]
