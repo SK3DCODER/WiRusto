@@ -118,7 +118,7 @@ impl Layout {
         }
         let stage = self.root.join(".update");
         fs::create_dir(&stage)?;
-        let mut exchanged = 0;
+        let mut exchanged = Vec::with_capacity(FILES.len());
         let result = (|| {
             for (i, bytes) in payload.into_iter().enumerate() {
                 let file = stage.join(FILES[i]);
@@ -136,17 +136,24 @@ impl Layout {
             for (i, name) in FILES.iter().enumerate() {
                 let current = self.root.join(name);
                 let backup = stage.join(format!("{i}.previous"));
-                fs::rename(&current, &backup)?;
-                exchanged += 1;
+                let existed = current.try_exists()?;
+                if existed {
+                    fs::rename(&current, &backup)?;
+                }
+                exchanged.push((i, existed));
                 fs::rename(stage.join(name), current)?;
             }
             replace(&self.root.join("installed"), version.as_bytes())
         })();
         if result.is_err() {
-            for (i, name) in FILES.iter().enumerate().take(exchanged).rev() {
-                if let Err(e) =
-                    fs::rename(stage.join(format!("{i}.previous")), self.root.join(name))
-                {
+            for (i, existed) in exchanged.into_iter().rev() {
+                let current = self.root.join(FILES[i]);
+                let restored = if existed {
+                    fs::rename(stage.join(format!("{i}.previous")), current)
+                } else {
+                    remove(&current)
+                };
+                if let Err(e) = restored {
                     return Err(io::Error::other(format!(
                         "Резервные файлы сохранены в {}. {e}",
                         stage.display()
@@ -156,6 +163,66 @@ impl Layout {
         }
         let _ = fs::remove_dir_all(stage);
         result
+    }
+
+    pub fn repair_shortcuts(&self, desktop: bool) -> io::Result<()> {
+        if fs::read(self.root.join("wirusto.owner"))? != b"WiRusto 0.2"
+            || !self.root.join("installed").is_file()
+            || !self.root.join("menu.owner").is_file()
+        {
+            return Err(io::Error::other("Установка WiRusto не завершена"));
+        }
+        fs::create_dir_all(self.menu())?;
+        for (i, name) in FILES[..4].iter().enumerate() {
+            let generated = self.generated(i);
+            if !generated.try_exists()? {
+                let target = self.root.join(name);
+                if !target.is_file() {
+                    return Err(io::Error::other(format!("Не найден {name}")));
+                }
+                native::link(&generated, &target, "")?;
+            }
+            Self::copy_shortcut(&generated, &self.menu().join(name).with_extension("lnk"))?;
+        }
+        for (name, args) in DESKTOP_LINKS {
+            let generated = self.root.join(name);
+            if !generated.try_exists()? {
+                let target = self.root.join(FILES[4]);
+                if !target.is_file() {
+                    return Err(io::Error::other("Не найдена Панель WiRusto"));
+                }
+                native::link(&generated, &target, args)?;
+            }
+            Self::copy_shortcut(&generated, &self.menu().join(name))?;
+        }
+        if desktop {
+            let folder = self
+                .desktop
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Рабочий стол недоступен"))?;
+            Self::copy_shortcut(
+                &self.root.join("Панель WiRusto.lnk"),
+                &folder.join("Панель WiRusto.lnk"),
+            )?;
+            #[cfg(windows)]
+            native::refresh_folder(folder);
+        }
+        #[cfg(windows)]
+        native::refresh_folder(&self.programs);
+        Ok(())
+    }
+
+    fn copy_shortcut(source: &Path, target: &Path) -> io::Result<()> {
+        let data = fs::read(source)?;
+        match fs::read(target) {
+            Ok(existing) if existing == data => Ok(()),
+            Ok(_) => Err(io::Error::other(format!(
+                "Уже существует другой ярлык {}",
+                target.display()
+            ))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => write_new(target, data.as_slice()),
+            Err(e) => Err(e),
+        }
     }
 
     fn populate(&self, switch: bool, payload: [&[u8]; 5]) -> io::Result<usize> {
@@ -249,6 +316,14 @@ impl Layout {
             }
             remove(&saved)?;
         }
+        if let Some(folder) = &self.desktop {
+            let link = folder.join("Панель WiRusto.lnk");
+            let source = self.root.join("Панель WiRusto.lnk");
+            if link.try_exists()? && source.try_exists()? && fs::read(&link)? == fs::read(&source)?
+            {
+                remove(&link)?;
+            }
+        }
         remove(&self.root.join("installed"))?;
         for (name, _) in DESKTOP_LINKS {
             let backup = self.root.join(name);
@@ -322,6 +397,11 @@ mod tests {
         exercise("update", |layout, initial, link| {
             layout.install(true, [initial; 5]).unwrap();
             let before = fs::read(&link).unwrap();
+            let desktop = layout.desktop.as_ref().unwrap().join("Панель WiRusto.lnk");
+            fs::remove_file(layout.menu().join("Панель WiRusto.lnk")).unwrap();
+            layout.repair_shortcuts(true).unwrap();
+            assert!(desktop.exists());
+            assert!(layout.menu().join("Панель WiRusto.lnk").exists());
             let package = |bytes: &[u8]| {
                 let mut zip = GzEncoder::new(Vec::new(), Compression::fast());
                 zip.write_all(bytes).unwrap();
@@ -333,6 +413,7 @@ mod tests {
                 .update_apps("0.2.1", [&new, &new, &invalid, &new, &new])
                 .is_err());
             assert_eq!(fs::read(layout.root.join(FILES[0])).unwrap(), b"app");
+            fs::remove_file(layout.root.join(FILES[0])).unwrap();
             layout.update_apps("0.2.1", [&new; 5]).unwrap();
             let previous = package(b"MZold");
             layout.update_apps("0.2.0", [&previous; 5]).unwrap();
@@ -344,6 +425,7 @@ mod tests {
                 b"original"
             );
             layout.uninstall().unwrap();
+            assert!(!desktop.exists());
         });
     }
 

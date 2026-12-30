@@ -183,7 +183,10 @@ impl eframe::App for Desktop {
                     vec2(ui.available_width(), 22.),
                     Layout::right_to_left(Align::Center),
                     |ui| {
-                        if ui.small_button("⚙").on_hover_text("Оформление").clicked() {
+                        if ui
+                            .small_button(fonts::label("\u{e900}   Оформление"))
+                            .clicked()
+                        {
                             self.style_open = true;
                         }
                     },
@@ -268,7 +271,8 @@ impl eframe::App for Desktop {
     }
 }
 fn main() -> eframe::Result<()> {
-    let mut args = std::env::args().skip(1);
+    let style_open = std::env::args_os().skip(1).any(|arg| arg == "--appearance");
+    let mut args = std::env::args().skip(1).filter(|arg| arg != "--appearance");
     let (mode, title, size) = match args.next().as_deref() {
         Some("--editor") => (Mode::Editor, "WiRusto Блокнот", [672., 485.]),
         Some("--bar") => (Mode::Bar, "Панель WiRusto", [505., 76.]),
@@ -298,7 +302,7 @@ fn main() -> eframe::Result<()> {
                     Mode::Bar => "bar",
                     Mode::Run => "run",
                 }),
-                style_open: false,
+                style_open,
                 style_sized: false,
                 mode,
                 path: args.next().unwrap_or_default(),

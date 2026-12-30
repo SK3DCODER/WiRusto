@@ -65,7 +65,7 @@ impl TaskManager {
         fonts::install(&cc.egui_ctx);
         let (rate, dark, lang) = settings::load();
         let mut app = Self {
-            appearance_open: false,
+            appearance_open: std::env::args_os().skip(1).any(|arg| arg == "--appearance"),
             appearance: crate::appearance::Appearance::load("taskmgr"),
             sys: System::new(),
             users: Users::new_with_refreshed_list(),
@@ -235,7 +235,7 @@ impl TaskManager {
                 ui.painter(),
                 title,
                 '\u{e922}',
-                self.tr("Диспетчер задач", "Task Manager"),
+                self.tr("Диспетчер задач WiRusto", "WiRusto Task Manager"),
                 p.text,
             );
             if matches!(self.tab, 0 | 2 | 3 | 4 | 5 | 6) {
@@ -317,6 +317,16 @@ impl TaskManager {
             ui.label(RichText::new(self.title(self.tab)).size(16.).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button(glyph('\u{e92b}'), |ui| {
+                    if ui
+                        .button(label(self.tr(
+                            "\u{e900}  Оформление WiRusto",
+                            "\u{e900}  WiRusto appearance",
+                        )))
+                        .clicked()
+                    {
+                        self.appearance_open = true;
+                        ui.close_menu();
+                    }
                     if ui
                         .button(label(
                             self.tr("\u{e72c}   Обновить     F5", "\u{e72c}   Refresh     F5"),
@@ -486,6 +496,10 @@ impl eframe::App for TaskManager {
             p.apply(ctx)
         }
         self.appearance.apply(ctx);
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Comma)) {
+            self.appearance_open = !self.appearance_open;
+        }
+
         let surface = self.appearance;
         let modal = self.run.is_some() || self.confirm.is_some();
         if !modal {

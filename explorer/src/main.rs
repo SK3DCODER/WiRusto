@@ -32,7 +32,7 @@ fn load_icon() -> egui::IconData {
 fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Проводник")
+            .with_title("Проводник WiRusto")
             .with_decorations(false)
             .with_transparent(true)
             .with_icon(load_icon())
@@ -41,7 +41,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Explorer",
+        "Проводник WiRusto",
         opts,
         Box::new(|cc| Ok(Box::new(app::Explorer::new(cc)))),
     )

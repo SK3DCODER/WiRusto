@@ -6,6 +6,7 @@ pub struct Appearance {
     mode: u8,
     opacity: u8,
     accent: Color32,
+    background: Option<Color32>,
     radius: u8,
     font: u8,
     spacing: u8,
@@ -17,6 +18,7 @@ impl Default for Appearance {
             mode: 0,
             opacity: 100,
             accent: Color32::from_rgb(72, 142, 224),
+            background: None,
             radius: 7,
             font: 13,
             spacing: 5,
@@ -53,6 +55,12 @@ impl Appearance {
                     green.min(255) as u8,
                     blue.min(255) as u8,
                 ),
+                background: match (values.next(), values.next(), values.next()) {
+                    (Some(r), Some(g), Some(b)) if r < 256 && g < 256 && b < 256 => {
+                        Some(Color32::from_rgb(r as u8, g as u8, b as u8))
+                    }
+                    _ => None,
+                },
                 radius: radius.min(18) as u8,
                 font: font.clamp(11, 20) as u8,
                 spacing: spacing.clamp(2, 10) as u8,
@@ -64,23 +72,27 @@ impl Appearance {
     fn save(self, profile: &str) -> std::io::Result<()> {
         let path = Self::path(profile);
         std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(
-            path,
-            format!(
-                "{} {} {} {} {} {} {} {} {}\n",
-                self.mode,
-                self.opacity,
-                self.accent.r(),
-                self.accent.g(),
-                self.accent.b(),
-                self.radius,
-                self.font,
-                self.spacing,
-                self.animation
-            ),
-        )
+        let mut data = format!(
+            "{} {} {} {} {} {} {} {} {}",
+            self.mode,
+            self.opacity,
+            self.accent.r(),
+            self.accent.g(),
+            self.accent.b(),
+            self.radius,
+            self.font,
+            self.spacing,
+            self.animation
+        );
+        if let Some(color) = self.background {
+            use std::fmt::Write;
+            let _ = write!(data, " {} {} {}", color.r(), color.g(), color.b());
+        }
+        data.push('\n');
+        std::fs::write(path, data)
     }
     pub fn surface(self, base: Color32) -> Color32 {
+        let base = self.background.unwrap_or(base);
         let color = match self.mode {
             1 => base.lerp_to_gamma(self.accent, 0.08),
             2 => base.lerp_to_gamma(self.accent, 0.19),
@@ -151,6 +163,27 @@ impl Appearance {
             ui.color_edit_button_srgba(&mut draft.accent);
             ui.label("Акцент");
         });
+        ui.horizontal(|ui| {
+            let mut custom = draft.background.is_some();
+            if ui.checkbox(&mut custom, "Свой фон").changed() {
+                draft.background = custom.then_some(ui.visuals().panel_fill);
+            }
+            if let Some(bg) = &mut draft.background {
+                ui.color_edit_button_srgba(bg);
+            }
+        });
+        let (preview, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
+        ui.painter()
+            .rect_filled(preview, 4., draft.surface(ui.visuals().panel_fill));
+        ui.painter()
+            .circle_filled(preview.left_center() + vec2(17., 0.), 6., draft.accent);
+        ui.painter().text(
+            preview.left_center() + vec2(31., 0.),
+            Align2::LEFT_CENTER,
+            "Предпросмотр",
+            FontId::proportional(f32::from(draft.font)),
+            ui.visuals().text_color(),
+        );
         let status = Id::new(("style saved", profile));
         ui.horizontal(|ui| {
             if ui.button("Сбросить").clicked() {
@@ -175,10 +208,15 @@ impl Appearance {
             .data_mut(|d| d.insert_temp(Id::new(("style draft", profile)), draft));
     }
     pub fn dialog(&mut self, ctx: &Context, profile: &str, open: &mut bool) {
-        Window::new("Оформление WiRusto")
-            .open(open)
-            .default_width(386.)
-            .collapsible(false)
-            .show(ctx, |ui| self.panel(ui, profile));
+        Window::new(match profile {
+            "explorer" => "Оформление · Проводник WiRusto",
+            "taskmgr" => "Оформление · Диспетчер задач WiRusto",
+            "editor" => "Оформление · Блокнот WiRusto",
+            _ => "Оформление WiRusto",
+        })
+        .open(open)
+        .default_width(386.)
+        .collapsible(false)
+        .show(ctx, |ui| self.panel(ui, profile));
     }
 }
