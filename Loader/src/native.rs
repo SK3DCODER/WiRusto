@@ -89,3 +89,28 @@ pub fn points_to(path: &Path, target: &Path) -> bool {
         .flatten()
         .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(target.as_os_str()))
 }
+
+pub fn refresh_folder(folder: &Path) {
+    let path = HSTRING::from(folder.as_os_str());
+    // Tell the Shell to refresh its view of newly created shortcuts without restarting it.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEDIR,
+            SHCNF_PATHW,
+            Some(path.as_ptr().cast()),
+            None,
+        )
+    }
+}
+
+pub fn refresh_link(link: &Path) {
+    let path = HSTRING::from(link.as_os_str());
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW,
+            Some(path.as_ptr().cast()),
+            None,
+        )
+    }
+}

@@ -33,6 +33,7 @@ pub struct Layout {
     pub root: PathBuf,
     pub programs: PathBuf,
     pub desktop: Option<PathBuf>,
+    pub taskbar: Option<PathBuf>,
     pub system: [PathBuf; 4],
 }
 fn write_new(path: &Path, mut data: impl Read) -> io::Result<()> {
@@ -92,6 +93,126 @@ impl Layout {
     fn generated(&self, i: usize) -> PathBuf {
         self.root.join(FILES[i]).with_extension("lnk")
     }
+    fn switch_link(&self, path: &Path, saved: &Path, index: usize) -> io::Result<bool> {
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() < 1024 * 1024)
+            || !native::points_to(path, &self.system[index])
+        {
+            return Ok(false);
+        }
+        let old = fs::read(path)?;
+        let installed = fs::read(self.generated(index))?;
+        fs::create_dir_all(saved.parent().unwrap())?;
+        match fs::read(saved) {
+            Ok(previous) if previous != old => {
+                return Err(io::Error::other(format!(
+                    "Ярлык изменён: {}",
+                    path.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => write_new(saved, old.as_slice())?,
+            Err(e) => return Err(e),
+        }
+        if fs::read(path)? != old {
+            return Err(io::Error::other("Ярлык изменён"));
+        }
+        replace(path, &installed)?;
+        #[cfg(windows)]
+        native::refresh_link(path);
+        Ok(true)
+    }
+
+    pub fn switch_shortcuts(&self) -> io::Result<usize> {
+        if fs::read(self.root.join("wirusto.owner"))? != b"WiRusto 0.2" {
+            return Err(io::Error::other("Установка WiRusto не найдена"));
+        }
+        let mut count = 0;
+        for (slot, (i, path)) in self.candidates().into_iter().enumerate() {
+            if let Some(path) = path {
+                count += usize::from(self.switch_link(
+                    &path,
+                    &self.backup().join(format!("{slot}.lnk")),
+                    i,
+                )?);
+            }
+        }
+        if let Some(folder) = &self.taskbar {
+            match fs::read_dir(folder) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry?;
+                        let path = entry.path();
+                        if !entry.file_type()?.is_file()
+                            || !path
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+                        {
+                            continue;
+                        }
+                        for i in 0..ORIGINAL.len() {
+                            if self.switch_link(
+                                &path,
+                                &self.backup().join("TaskBar").join(entry.file_name()),
+                                i,
+                            )? {
+                                count += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(count)
+    }
+
+    fn restore_taskbar(&self) -> io::Result<()> {
+        let backup = self.backup().join("TaskBar");
+        let entries = match fs::read_dir(&backup) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let folder = self
+            .taskbar
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Папка панели задач недоступна"))?;
+        for entry in entries {
+            let entry = entry?;
+            let saved = entry.path();
+            let path = folder.join(entry.file_name());
+            // Don't recreate a shortcut explicitly unpinned since installation.
+            if path.try_exists()? {
+                let old = fs::read(&saved)?;
+                let current = fs::read(&path)?;
+                if current != old {
+                    let index = self
+                        .system
+                        .iter()
+                        .position(|exe| native::points_to(&saved, exe))
+                        .ok_or_else(|| io::Error::other("Не удалось прочитать резервный ярлык"))?;
+                    if current != fs::read(self.generated(index))?
+                        && !native::points_to(&path, &self.root.join(FILES[index]))
+                    {
+                        return Err(io::Error::other(format!(
+                            "Изменён закреплённый ярлык {}",
+                            path.display()
+                        )));
+                    }
+                    replace(&path, &old)?;
+                    #[cfg(windows)]
+                    native::refresh_link(&path);
+                }
+            }
+            remove(&saved)?;
+        }
+        fs::remove_dir(backup)
+    }
+
     pub fn install(&self, switch: bool, payload: [&[u8]; 5]) -> io::Result<usize> {
         fs::create_dir_all(self.root.parent().unwrap())?;
         fs::create_dir(&self.root)?;
@@ -118,7 +239,7 @@ impl Layout {
         }
         let stage = self.root.join(".update");
         fs::create_dir(&stage)?;
-        let mut exchanged = 0;
+        let mut exchanged = Vec::with_capacity(FILES.len());
         let result = (|| {
             for (i, bytes) in payload.into_iter().enumerate() {
                 let file = stage.join(FILES[i]);
@@ -136,17 +257,24 @@ impl Layout {
             for (i, name) in FILES.iter().enumerate() {
                 let current = self.root.join(name);
                 let backup = stage.join(format!("{i}.previous"));
-                fs::rename(&current, &backup)?;
-                exchanged += 1;
+                let existed = current.try_exists()?;
+                if existed {
+                    fs::rename(&current, &backup)?;
+                }
+                exchanged.push((i, existed));
                 fs::rename(stage.join(name), current)?;
             }
             replace(&self.root.join("installed"), version.as_bytes())
         })();
         if result.is_err() {
-            for (i, name) in FILES.iter().enumerate().take(exchanged).rev() {
-                if let Err(e) =
-                    fs::rename(stage.join(format!("{i}.previous")), self.root.join(name))
-                {
+            for (i, existed) in exchanged.into_iter().rev() {
+                let current = self.root.join(FILES[i]);
+                let restored = if existed {
+                    fs::rename(stage.join(format!("{i}.previous")), current)
+                } else {
+                    remove(&current)
+                };
+                if let Err(e) = restored {
                     return Err(io::Error::other(format!(
                         "Резервные файлы сохранены в {}. {e}",
                         stage.display()
@@ -156,6 +284,66 @@ impl Layout {
         }
         let _ = fs::remove_dir_all(stage);
         result
+    }
+
+    pub fn repair_shortcuts(&self, desktop: bool) -> io::Result<()> {
+        if fs::read(self.root.join("wirusto.owner"))? != b"WiRusto 0.2"
+            || !self.root.join("installed").is_file()
+            || !self.root.join("menu.owner").is_file()
+        {
+            return Err(io::Error::other("Установка WiRusto не завершена"));
+        }
+        fs::create_dir_all(self.menu())?;
+        for (i, name) in FILES[..4].iter().enumerate() {
+            let generated = self.generated(i);
+            if !generated.try_exists()? {
+                let target = self.root.join(name);
+                if !target.is_file() {
+                    return Err(io::Error::other(format!("Не найден {name}")));
+                }
+                native::link(&generated, &target, "")?;
+            }
+            Self::copy_shortcut(&generated, &self.menu().join(name).with_extension("lnk"))?;
+        }
+        for (name, args) in DESKTOP_LINKS {
+            let generated = self.root.join(name);
+            if !generated.try_exists()? {
+                let target = self.root.join(FILES[4]);
+                if !target.is_file() {
+                    return Err(io::Error::other("Не найдена Панель WiRusto"));
+                }
+                native::link(&generated, &target, args)?;
+            }
+            Self::copy_shortcut(&generated, &self.menu().join(name))?;
+        }
+        if desktop {
+            let folder = self
+                .desktop
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Рабочий стол недоступен"))?;
+            Self::copy_shortcut(
+                &self.root.join("Панель WiRusto.lnk"),
+                &folder.join("Панель WiRusto.lnk"),
+            )?;
+            #[cfg(windows)]
+            native::refresh_folder(folder);
+        }
+        #[cfg(windows)]
+        native::refresh_folder(&self.programs);
+        Ok(())
+    }
+
+    fn copy_shortcut(source: &Path, target: &Path) -> io::Result<()> {
+        let data = fs::read(source)?;
+        match fs::read(target) {
+            Ok(existing) if existing == data => Ok(()),
+            Ok(_) => Err(io::Error::other(format!(
+                "Уже существует другой ярлык {}",
+                target.display()
+            ))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => write_new(target, data.as_slice()),
+            Err(e) => Err(e),
+        }
     }
 
     fn populate(&self, switch: bool, payload: [&[u8]; 5]) -> io::Result<usize> {
@@ -193,26 +381,7 @@ impl Layout {
                 fs::File::open(self.root.join(name))?,
             )?;
         }
-        let mut count = 0;
-        if switch {
-            for (slot, (i, path)) in self.candidates().into_iter().enumerate() {
-                let Some(path) = path else { continue };
-                if !path
-                    .symlink_metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() < 1024 * 1024)
-                    || !native::points_to(&path, &self.system[i])
-                {
-                    continue;
-                }
-                let old = fs::read(&path)?;
-                write_new(&self.backup().join(format!("{slot}.lnk")), old.as_slice())?;
-                if fs::read(&path)? != old {
-                    return Err(io::Error::other("Ярлык изменился"));
-                }
-                replace(&path, &fs::read(self.generated(i))?)?;
-                count += 1;
-            }
-        }
+        let count = if switch { self.switch_shortcuts()? } else { 0 };
         write_new(
             &self.root.join("installed"),
             env!("CARGO_PKG_VERSION").as_bytes(),
@@ -223,6 +392,7 @@ impl Layout {
         if fs::read(self.root.join("wirusto.owner"))? != b"WiRusto 0.2" {
             return Err(io::Error::other("Чужой каталог"));
         }
+        self.restore_taskbar()?;
         let owns = self.root.join("menu.owner").try_exists()?;
         for (slot, (i, path)) in self.candidates().into_iter().enumerate() {
             let saved = self.backup().join(format!("{slot}.lnk"));
@@ -248,6 +418,14 @@ impl Layout {
                 write_new(&path, old.as_slice())?
             }
             remove(&saved)?;
+        }
+        if let Some(folder) = &self.desktop {
+            let link = folder.join("Панель WiRusto.lnk");
+            let source = self.root.join("Панель WiRusto.lnk");
+            if link.try_exists()? && source.try_exists()? && fs::read(&link)? == fs::read(&source)?
+            {
+                remove(&link)?;
+            }
         }
         remove(&self.root.join("installed"))?;
         for (name, _) in DESKTOP_LINKS {
@@ -301,6 +479,7 @@ mod tests {
         let layout = Layout {
             root: base.join("WiRusto"),
             desktop: Some(base.clone()),
+            taskbar: Some(base.join("TaskBar")),
             programs: base.join("Programs"),
             system: ORIGINAL.map(|n| base.join(n)),
         };
@@ -318,10 +497,31 @@ mod tests {
         fs::remove_dir_all(base).unwrap()
     }
     #[test]
+    fn switches_and_restores_pinned_shortcut_with_custom_name() {
+        exercise("pinned", |layout, payload, _| {
+            let folder = layout.taskbar.as_ref().unwrap();
+            fs::create_dir(folder).unwrap();
+            let pin = folder.join("Мои файлы.lnk");
+            native::link(&pin, &layout.system[0], "").unwrap();
+            let original = fs::read(&pin).unwrap();
+            layout.install(false, [payload; 5]).unwrap();
+            assert_eq!(layout.switch_shortcuts().unwrap(), 2);
+            assert!(native::points_to(&pin, &layout.root.join(FILES[0])));
+            assert_eq!(layout.switch_shortcuts().unwrap(), 0);
+            layout.uninstall().unwrap();
+            assert_eq!(fs::read(pin).unwrap(), original);
+        })
+    }
+    #[test]
     fn update_and_rollback_leave_originals_and_links_intact() {
         exercise("update", |layout, initial, link| {
             layout.install(true, [initial; 5]).unwrap();
             let before = fs::read(&link).unwrap();
+            let desktop = layout.desktop.as_ref().unwrap().join("Панель WiRusto.lnk");
+            fs::remove_file(layout.menu().join("Панель WiRusto.lnk")).unwrap();
+            layout.repair_shortcuts(true).unwrap();
+            assert!(desktop.exists());
+            assert!(layout.menu().join("Панель WiRusto.lnk").exists());
             let package = |bytes: &[u8]| {
                 let mut zip = GzEncoder::new(Vec::new(), Compression::fast());
                 zip.write_all(bytes).unwrap();
@@ -333,6 +533,7 @@ mod tests {
                 .update_apps("0.2.1", [&new, &new, &invalid, &new, &new])
                 .is_err());
             assert_eq!(fs::read(layout.root.join(FILES[0])).unwrap(), b"app");
+            fs::remove_file(layout.root.join(FILES[0])).unwrap();
             layout.update_apps("0.2.1", [&new; 5]).unwrap();
             let previous = package(b"MZold");
             layout.update_apps("0.2.0", [&previous; 5]).unwrap();
@@ -344,6 +545,7 @@ mod tests {
                 b"original"
             );
             layout.uninstall().unwrap();
+            assert!(!desktop.exists());
         });
     }
 

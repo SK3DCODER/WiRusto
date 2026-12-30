@@ -125,7 +125,10 @@ impl Explorer {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::fonts::install(&cc.egui_ctx);
         let settings = settings::load();
-        let mut args = std::env::args_os().skip(1);
+        let appearance_open = std::env::args_os().skip(1).any(|arg| arg == "--appearance");
+        let mut args = std::env::args_os()
+            .skip(1)
+            .filter(|arg| arg != "--appearance");
         let mut target = args.next().map(PathBuf::from);
         let mut select = None;
         if let Some(path) = target.as_ref() {
@@ -184,7 +187,7 @@ impl Explorer {
             rename_buf: String::new(),
             focus_name: false,
             appearance: crate::appearance::Appearance::load("explorer"),
-            appearance_open: false,
+            appearance_open,
             deleting: None,
             removing: None,
             error: String::new(),
@@ -1239,6 +1242,16 @@ impl Explorer {
                     ui.close_menu()
                 }
             });
+            if ui
+                .add(Button::new(self.glyph('\u{e900}')).min_size(vec2(27., 24.)))
+                .on_hover_text(self.tr(
+                    "Оформление Проводника WiRusto",
+                    "WiRusto Explorer appearance",
+                ))
+                .clicked()
+            {
+                self.appearance_open = true;
+            }
             if ui.available_width() > 35. {
                 let label = if ui.available_width() > 100. {
                     self.tr("◫  Сведения", "◫  Details")
@@ -2172,11 +2185,15 @@ impl eframe::App for Explorer {
                 .inner_margin(Margin::symmetric(x, y))
         };
         TopBottomPanel::top("tabs")
-            .frame(Frame::none().fill(p.tabbar).inner_margin(Margin {
-                left: 7.,
-                top: 4.,
-                ..Default::default()
-            }))
+            .frame(
+                Frame::none()
+                    .fill(appearance.surface(p.tabbar))
+                    .inner_margin(Margin {
+                        left: 7.,
+                        top: 4.,
+                        ..Default::default()
+                    }),
+            )
             .show(ctx, |ui| {
                 if !enabled {
                     ui.disable()

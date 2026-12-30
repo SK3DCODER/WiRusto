@@ -24,7 +24,7 @@ fn main() -> eframe::Result {
         height: 64,
     };
     eframe::run_native(
-        "Диспетчер задач",
+        "Диспетчер задач WiRusto",
         eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
                 .with_decorations(false)
