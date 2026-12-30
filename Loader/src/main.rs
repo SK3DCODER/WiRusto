@@ -191,7 +191,18 @@ impl Setup {
             ui.radio_value(&mut self.switch, true, "Переключить подходящие ярлыки");
             ui.weak("Копии оригиналов и изменённых ярлыков хранятся в Backup.");
             ui.add_space(8.);
-            if ui.button("Установить").clicked() {
+            if ui
+                .add_sized(
+                    [150., 34.],
+                    Button::new(
+                        RichText::new("Установить")
+                            .color(Color32::from_gray(18))
+                            .strong(),
+                    )
+                    .fill(self.style.accent()),
+                )
+                .clicked()
+            {
                 self.operation(ctx, None);
             }
         } else if self.confirm {
@@ -313,7 +324,7 @@ impl eframe::App for Setup {
                     .inner_margin(16.),
             )
             .show(ctx, |ui| {
-                ui.heading("WiRusto");
+                ui.label(RichText::new("WiRusto").size(25.).strong());
                 ui.weak(format!("Установщик {}", env!("CARGO_PKG_VERSION")));
                 ui.add_space(20.);
                 for (i, (icon, title)) in [
@@ -400,7 +411,13 @@ fn main() -> eframe::Result<()> {
         opts,
         Box::new(|cc| {
             fonts::install(&cc.egui_ctx);
-            cc.egui_ctx.set_visuals(Visuals::dark());
+            let mut visuals = Visuals::dark();
+            visuals.override_text_color = Some(Color32::from_rgb(227, 232, 243));
+            visuals.extreme_bg_color = Color32::from_rgb(20, 25, 36);
+            visuals.panel_fill = Color32::from_rgb(28, 34, 48);
+            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(37, 45, 63);
+            visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(48, 62, 83);
+            cc.egui_ctx.set_visuals(visuals);
             let mut app = Setup {
                 remove: installed(),
                 style: appearance::Appearance::load("setup"),
