@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod caption;
 mod fs_ops;
 mod icons;
 mod settings;
@@ -21,6 +22,7 @@ fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Проводник")
+            .with_decorations(false)
             .with_icon(load_icon())
             .with_inner_size([1020.0, 620.0])
             .with_min_inner_size([640.0, 400.0]),

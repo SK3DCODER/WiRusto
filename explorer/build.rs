@@ -8,7 +8,16 @@ fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let res_path = out_dir.join("explorer.res");
 
-    if let Some(rc) = find_rc() {
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-gnu") {
+        let obj = out_dir.join("explorer.o");
+        let status = Command::new("x86_64-w64-mingw32-windres")
+            .args(["assets/explorer.rc", "-O", "coff", "-o"])
+            .arg(&obj)
+            .status();
+        if matches!(status,Ok(s) if s.success()) {
+            println!("cargo:rustc-link-arg-bins={}", obj.display());
+        }
+    } else if let Some(rc) = find_rc() {
         let status = Command::new(rc)
             .args(["/nologo", "/fo"])
             .arg(&res_path)

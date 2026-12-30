@@ -37,6 +37,14 @@ extern "system" {
 }
 
 pub fn list_drives() -> Vec<Drive> {
+    #[cfg(not(windows))]
+    return vec![Drive {
+        letter: "/".into(),
+        root: "/".into(),
+        free: 0,
+        total: 0,
+    }];
+    #[cfg(windows)]
     let mut out = Vec::new();
     #[cfg(target_os = "windows")]
     unsafe {
@@ -64,16 +72,16 @@ pub fn list_drives() -> Vec<Drive> {
             });
         }
     }
+    #[cfg(windows)]
     out
 }
 
-pub fn read_dir(path: &Path, show_hidden: bool, filter: &str) -> Vec<Entry> {
-    let Ok(rd) = fs::read_dir(path) else {
-        return Vec::new();
-    };
+pub fn read_dir(path: &Path, show_hidden: bool, filter: &str) -> std::io::Result<Vec<Entry>> {
+    let rd = fs::read_dir(path)?;
     let q = filter.trim().to_lowercase();
     let mut out = Vec::new();
-    for item in rd.flatten() {
+    for item in rd {
+        let item = item?;
         let p = item.path();
         let name = item.file_name().to_string_lossy().to_string();
         if !q.is_empty() && !name.to_lowercase().contains(&q) {
@@ -112,7 +120,7 @@ pub fn read_dir(path: &Path, show_hidden: bool, filter: &str) -> Vec<Entry> {
             ext,
         });
     }
-    out
+    Ok(out)
 }
 
 pub fn fmt_size(bytes: u64) -> String {
@@ -131,57 +139,130 @@ pub fn fmt_date(secs: u64) -> String {
     if secs == 0 {
         return String::new();
     }
-    let days = (secs / 86400) as i64;
-    let tod = secs % 86400;
-    let h = tod / 3600;
-    let m = (tod % 3600) / 60;
-    let z = days + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mo <= 2 { y + 1 } else { y };
-    format!("{d:02}.{mo:02}.{y:04} {h:02}:{m:02}")
+    chrono::DateTime::from_timestamp(secs as i64, 0)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%d.%m.%Y %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 pub fn user_folder(sub: &str) -> Option<PathBuf> {
-    let base = std::env::var_os("USERPROFILE")?;
-    let p = PathBuf::from(base).join(sub);
-    if p.exists() { Some(p) } else { None }
+    match sub {
+        "Desktop" => dirs::desktop_dir(),
+        "Documents" => dirs::document_dir(),
+        "Music" => dirs::audio_dir(),
+        "Videos" => dirs::video_dir(),
+        "Downloads" => dirs::download_dir(),
+        "Pictures" => dirs::picture_dir(),
+        _ => None,
+    }
+    .filter(|p| p.is_dir())
 }
 
-pub fn open_path(p: &Path) {
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", &p.to_string_lossy()])
-        .spawn();
+pub fn open_path(p: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                verb: *const u16,
+                file: *const u16,
+                args: *const u16,
+                dir: *const u16,
+                show: i32,
+            ) -> isize;
+        }
+        let wide: Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();
+        let null = std::ptr::null();
+        let code = unsafe { ShellExecuteW(0, null, wide.as_ptr(), null, null, 1) };
+        if code <= 32 {
+            return Err(std::io::Error::other(format!(
+                "ShellExecuteW ({code}) — {}",
+                p.display()
+            )));
+        }
+    }
+    #[cfg(not(windows))]
+    Command::new("xdg-open").arg(p).spawn()?;
+    Ok(())
 }
 
-pub fn open_terminal(dir: &Path) {
-    let _ = Command::new("powershell")
-        .args(["-NoExit", "-Command", &format!("Set-Location '{}'", dir.display())])
-        .spawn();
+pub fn open_terminal(dir: &Path) -> std::io::Result<()> {
+    Command::new(if cfg!(windows) {
+        "powershell"
+    } else {
+        "x-terminal-emulator"
+    })
+    .current_dir(dir)
+    .spawn()?;
+    Ok(())
+}
+
+pub fn rename(src: &Path, name: &str) -> std::io::Result<()> {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let dst = src.with_file_name(name);
+    if src == dst {
+        return Ok(());
+    }
+    if dst.symlink_metadata().is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(src, dst)
 }
 
 pub fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
-        fs::create_dir_all(dst)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        fs::copy(src, dst)?;
-        Ok(())
+    if src.is_dir()
+        && dst
+            .parent()
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            .canonicalize()?
+            .starts_with(src.canonicalize()?)
+    {
+        return Err(std::io::ErrorKind::InvalidInput.into());
     }
+    copy_item(src, dst)
+}
+fn copy_item(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = src.symlink_metadata()?;
+    #[cfg(windows)]
+    if meta.file_attributes() & 0x400 != 0 {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    if meta.is_dir() {
+        fs::create_dir(dst)?;
+        for item in fs::read_dir(src)? {
+            let item = item?;
+            copy_item(&item.path(), &dst.join(item.file_name()))?;
+        }
+    } else if meta.is_file() {
+        let mut input = fs::File::open(src)?;
+        let mut output = fs::File::create_new(dst)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.set_permissions(meta.permissions())?;
+    } else {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
 }
 
 pub fn remove_path(p: &Path) -> std::io::Result<()> {
-    if p.is_dir() {
+    if p.file_name().is_none() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    return trash::delete(p).map_err(std::io::Error::other);
+    #[cfg(not(windows))]
+    if p.symlink_metadata()?.is_dir() {
         fs::remove_dir_all(p)
     } else {
         fs::remove_file(p)
@@ -190,7 +271,7 @@ pub fn remove_path(p: &Path) -> std::io::Result<()> {
 
 pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
     let mut candidate = dir.join(name);
-    if !candidate.exists() {
+    if candidate.symlink_metadata().is_err() {
         return candidate;
     }
     let stem = Path::new(name)
@@ -201,11 +282,82 @@ pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
         .extension()
         .map(|s| format!(".{}", s.to_string_lossy()))
         .unwrap_or_default();
-    for i in 2..1000 {
+    for i in 2.. {
         candidate = dir.join(format!("{stem} ({i}){ext}"));
-        if !candidate.exists() {
+        if candidate.symlink_metadata().is_err() {
             return candidate;
         }
     }
-    candidate
+    unreachable!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn with_folder(name: &str, test: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("wirusto-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        test(&dir);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn copy_rejects_descendant_before_creating_anything() {
+        with_folder("recursive", |dir| {
+            let child = dir.join("child");
+            fs::create_dir(&child).unwrap();
+            let dst = child.join("copy");
+            assert!(copy_recursive(dir, &dst).is_err());
+            assert!(!dst.exists());
+        });
+    }
+    #[test]
+    fn copy_preserves_existing_data() {
+        with_folder("copy", |dir| {
+            let src = dir.join("notes.txt");
+            let dst = dir.join("notes (2).txt");
+            fs::write(&src, b"first").unwrap();
+            fs::write(&dst, b"second").unwrap();
+            assert!(copy_recursive(&src, &dst).is_err());
+            assert_eq!(fs::read(dst).unwrap(), b"second");
+            let target = unique_name(dir, "notes.txt");
+            assert_eq!(target, dir.join("notes (3).txt"));
+            copy_recursive(&src, &target).unwrap();
+            assert_eq!(fs::read(target).unwrap(), b"first");
+        });
+    }
+    #[test]
+    fn rename_stays_in_folder_and_prevents_overwrite() {
+        with_folder("rename", |dir| {
+            let src = dir.join("a");
+            fs::write(&src, b"hello").unwrap();
+            fs::write(dir.join("b"), b"world").unwrap();
+            for invalid in ["b", "..", "../x", "a/b", "C:\\x", "", "a.", "a:b"] {
+                assert!(rename(&src, invalid).is_err());
+            }
+            rename(&src, "Файл.txt").unwrap();
+            let rows = read_dir(dir, false, "ФАЙЛ").unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "Файл.txt");
+        });
+    }
+    #[test]
+    fn missing_folder_is_not_an_empty_listing() {
+        with_folder("missing", |dir| {
+            assert!(read_dir(dir, false, "").unwrap().is_empty());
+            assert!(read_dir(&dir.join("missing"), false, "").is_err());
+        });
+    }
+    #[test]
+    fn refuse_non_item_paths() {
+        assert!(remove_path(Path::new("")).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn copy_does_not_follow_links() {
+        with_folder("link", |dir| {
+            let link = dir.join("loop");
+            std::os::unix::fs::symlink(dir, &link).unwrap();
+            assert!(copy_recursive(&link, &dir.join("copy")).is_err());
+        });
+    }
 }
