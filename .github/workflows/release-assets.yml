@@ -1,0 +1,26 @@
+name: Attach WiRusto installers
+on:
+  push:
+    branches: [wirusto-releases]
+    paths: [.github/workflows/release-assets.yml]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Attach installers from the published tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: SK3DCODER/WiRusto
+        run: |
+          set -euo pipefail
+          for tag in v0.2.1-preview.1 v0.2.0-preview.1; do
+            download="https://raw.githubusercontent.com/$GH_REPO/$tag/dist"
+            curl -fsSL --proto '=https' "$download/WiRusto-Setup-x64.exe" -o WiRusto-Setup-x64.exe
+            if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq WiRusto-Setup-x64.exe; then
+              gh release upload "$tag" WiRusto-Setup-x64.exe
+            fi
+            gh release view "$tag" --json assets --jq '.assets[] | select(.name == "WiRusto-Setup-x64.exe" and .size > 0) | .url'
+          done
