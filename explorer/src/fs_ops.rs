@@ -392,6 +392,25 @@ mod tests {
     fn refuse_non_item_paths() {
         assert!(remove_path(Path::new(""), true).is_err());
     }
+    #[test]
+    fn permanent_delete_removes_a_file() {
+        with_folder("delete-file", |dir| {
+            let file = dir.join("sample.txt");
+            fs::write(&file, b"sample").unwrap();
+            remove_path(&file, true).unwrap();
+            assert!(!file.exists());
+        });
+    }
+    #[test]
+    fn permanent_delete_removes_a_directory_tree() {
+        with_folder("delete-tree", |dir| {
+            let target = dir.join("folder");
+            fs::create_dir_all(target.join("nested")).unwrap();
+            fs::write(target.join("nested/file.txt"), b"sample").unwrap();
+            remove_path(&target, true).unwrap();
+            assert!(!target.exists());
+        });
+    }
     #[cfg(unix)]
     #[test]
     fn copy_does_not_follow_links() {

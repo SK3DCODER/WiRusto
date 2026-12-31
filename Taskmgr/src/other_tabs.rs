@@ -213,17 +213,12 @@ impl TaskManager {
                         }
                         3 => {
                             let row = &self.startup[i];
-                            let status = match row.enabled {
-                                None => "—",
-                                Some(true) => self.lang.t("Включено", "Enabled"),
-                                Some(false) => self.lang.t("Отключено", "Disabled"),
-                            };
                             draw(
                                 ui,
                                 r,
                                 [
                                     &row.name,
-                                    status,
+                                    "",
                                     if row.machine {
                                         self.lang.t("Все", "All users")
                                     } else {
@@ -240,24 +235,21 @@ impl TaskManager {
                                 } else {
                                     self.lang.t("Включить", "Enable")
                                 };
-                                let r = Rect::from_min_size(
+                                let action = Rect::from_min_size(
                                     r.min + vec2(widths[0], 0.),
                                     vec2(widths[1], r.height()),
                                 )
                                 .shrink2(vec2(3., 2.));
-                                let toggle = ui
-                                    .interact(r, ui.id().with(("approval", i)), Sense::click())
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(title);
-                                ui.painter().rect_stroke(
-                                    r,
-                                    4.,
-                                    Stroke::new(
-                                        1_f32,
-                                        if toggle.hovered() { p.accent } else { p.border },
-                                    ),
-                                );
-                                if toggle.clicked() {
+                                let state = if enabled {
+                                    self.lang.t("Включено", "Enabled")
+                                } else {
+                                    self.lang.t("Отключено", "Disabled")
+                                };
+                                if ui
+                                    .put(action, Button::new(label(title)).small())
+                                    .on_hover_text(state)
+                                    .clicked()
+                                {
                                     startup_action = Some(i);
                                 }
                                 res.context_menu(|ui| {

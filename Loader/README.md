@@ -22,7 +22,7 @@ CMD и PowerShell по умолчанию используют штатный и
 
 ## Сборка
 
-Соберите release-профили Cmd, Taskmgr и explorer и поместите четыре EXE в каталог `WIRUSTO_BIN`. Соберите из Loader `cargo build --locked --release --bin wirusto-desktop` и добавьте полученный EXE в тот же каталог. После этого выполните `cargo build --locked --release --bin wirusto-setup`. При кросс-сборке передайте всем командам одинаковый `--target x86_64-pc-windows-gnu`.
+Каждая программа собирается из собственной папки: `Cmd`, `PowerShell`, `Taskmgr`, `explorer` и `Loader`. PowerShell использует библиотеку команд из `Cmd`. Соберите `Cmd`, `PowerShell`, `Taskmgr` и `explorer`, поместите их EXE в каталог `WIRUSTO_BIN`, затем из `Loader` соберите `wirusto-desktop` и `wirusto-setup`. При кросс-сборке передайте всем командам одинаковый `--target x86_64-pc-windows-gnu`.
 
 Проверка формата и сборка Windows x64 проходят в Linux. Для проверки отображения материалов, потребления памяти, ярлыков и обновления на Windows нужны запуски на Windows 10 и 11.
 

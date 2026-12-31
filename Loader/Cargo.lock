@@ -3116,7 +3116,7 @@ dependencies = [
 
 [[package]]
 name = "wirusto-setup"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "dirs",
  "eframe",

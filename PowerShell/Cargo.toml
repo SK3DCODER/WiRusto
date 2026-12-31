@@ -1,0 +1,18 @@
+[package]
+name = "wirusto-powershell"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+wirusto-cmd = { path = "../Cmd" }
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[[bin]]
+name = "wirusto-powershell"
+path = "src/main.rs"
