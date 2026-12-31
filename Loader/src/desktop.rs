@@ -111,6 +111,13 @@ impl Desktop {
             );
             open = ui.button("Открыть").clicked();
             save |= ui.button("Сохранить").clicked();
+            if ui
+                .small_button(fonts::label("\u{e900}"))
+                .on_hover_text("Настройки Блокнота")
+                .clicked()
+            {
+                self.style_open = true;
+            }
         });
         if open || save {
             self.status = (if open { self.open() } else { self.save() })
@@ -166,9 +173,9 @@ impl eframe::App for Desktop {
             let size = if self.style_open {
                 vec2(510., 515.)
             } else if self.mode == Mode::Bar {
-                vec2(505., 76.)
+                vec2(505., 68.)
             } else {
-                vec2(450., 218.)
+                vec2(450., 180.)
             };
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
@@ -179,18 +186,6 @@ impl eframe::App for Desktop {
                     .fill(self.appearance.surface(ctx.style().visuals.panel_fill)),
             )
             .show(ctx, |ui| {
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 22.),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        if ui
-                            .small_button(fonts::label("\u{e900}   Оформление"))
-                            .clicked()
-                        {
-                            self.style_open = true;
-                        }
-                    },
-                );
                 if self.style_open && self.mode != Mode::Editor {
                     if ui.button("← Назад").clicked() {
                         self.style_open = false;
@@ -210,7 +205,18 @@ impl eframe::App for Desktop {
                         self.editor(ui, ctx);
                     }
                     Mode::Run => {
-                        ui.heading("Выполнить");
+                        ui.horizontal(|ui| {
+                            ui.heading("Выполнить");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button(fonts::label("\u{e900}"))
+                                    .on_hover_text("Настройки приложения")
+                                    .clicked()
+                                {
+                                    self.style_open = true;
+                                }
+                            });
+                        });
                         ui.label("Имя программы или путь к исполняемому файлу");
                         let r = ui
                             .add(TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY));
@@ -258,6 +264,13 @@ impl eframe::App for Desktop {
                                         app.spawn().err().map_or(String::new(), |e| e.to_string());
                                 }
                             }
+                            if ui
+                                .small_button(fonts::label("\u{e900}"))
+                                .on_hover_text("Настройки панели WiRusto")
+                                .clicked()
+                            {
+                                self.style_open = true;
+                            }
                         });
                         if !self.status.is_empty() {
                             ui.label(&self.status);
@@ -275,8 +288,8 @@ fn main() -> eframe::Result<()> {
     let mut args = std::env::args().skip(1).filter(|arg| arg != "--appearance");
     let (mode, title, size) = match args.next().as_deref() {
         Some("--editor") => (Mode::Editor, "WiRusto Блокнот", [672., 485.]),
-        Some("--bar") => (Mode::Bar, "Панель WiRusto", [505., 76.]),
-        _ => (Mode::Run, "WiRusto Выполнить", [450., 218.]),
+        Some("--bar") => (Mode::Bar, "Панель WiRusto", [505., 68.]),
+        _ => (Mode::Run, "WiRusto Выполнить", [450., 180.]),
     };
     let viewport = ViewportBuilder::default()
         .with_inner_size(size)
