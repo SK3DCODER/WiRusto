@@ -8,12 +8,6 @@ mod install;
 mod native;
 use eframe::egui::*;
 use std::sync::mpsc;
-#[path = "../../shared/appearance.rs"]
-#[allow(dead_code)]
-mod appearance;
-#[cfg(windows)]
-#[path = "../../shared/console_style.rs"]
-mod console_style;
 mod updates;
 #[cfg(windows)]
 fn layout() -> std::io::Result<install::Layout> {
@@ -60,7 +54,7 @@ impl App {
         (Self::Bar, "Панель WiRusto", '\u{e91c}'),
     ];
     #[cfg(windows)]
-    fn launch(self, settings: bool) -> std::io::Result<()> {
+    fn launch(self) -> std::io::Result<()> {
         let (index, mode) = match self {
             Self::Explorer => (0, None),
             Self::Tasks => (1, None),
@@ -82,13 +76,10 @@ impl App {
         if let Some(mode) = mode {
             child.arg(mode);
         }
-        if settings {
-            child.arg("--appearance");
-        }
         child.spawn().map(drop)
     }
     #[cfg(not(windows))]
-    fn launch(self, _: bool) -> std::io::Result<()> {
+    fn launch(self) -> std::io::Result<()> {
         Err(std::io::Error::other(
             "Приложения доступны в Windows 10 и 11 x64",
         ))
@@ -189,14 +180,12 @@ struct Setup {
     desktop: bool,
     open_after_install: bool,
     start_after_job: bool,
-    console_settings: Option<bool>,
     show_apps_after_job: bool,
     remove: bool,
     confirm: bool,
     msg: String,
     error: bool,
     page: usize,
-    style: appearance::Appearance,
     releases: Vec<updates::Release>,
     pending: Option<updates::Release>,
     updates_state: String,
@@ -208,30 +197,6 @@ fn installed_version() -> Option<String> {
     return std::fs::read_to_string(layout().ok()?.root.join("installed")).ok();
     #[cfg(not(windows))]
     None
-}
-#[cfg(windows)]
-fn terminal_style(ui: &mut Ui, ps: bool) {
-    let name = if ps { "PowerShell" } else { "CMD" };
-    ui.collapsing(name,|ui|{
-        let id=Id::new(("console",ps));
-        let (mut enabled,mut fg,mut bg)=ui.ctx().data_mut(|d|d.get_temp(id).unwrap_or_else(||console_style::load(ps).map_or((false,7,0),|(fg,bg)|(true,fg,bg))));
-        ui.checkbox(&mut enabled,"Свои цвета интерактивной консоли");
-        ui.add_enabled_ui(enabled,|ui|{
-            for (label,value) in [("Текст",&mut fg),("Фон",&mut bg)]{
-                let names=["Чёрный","Синий","Зелёный","Бирюзовый","Красный","Пурпурный","Жёлтый","Серый","Тёмно-серый","Ярко-синий","Ярко-зелёный","Ярко-бирюзовый","Ярко-красный","Ярко-пурпурный","Ярко-жёлтый","Белый"];
-                ComboBox::from_id_salt(label).selected_text(names[usize::from(*value)]).show_ui(ui,|ui|{
-                    for (i,name) in names.iter().enumerate(){ui.selectable_value(value,i as u8,*name);}
-                });
-            }
-        });
-        ui.ctx().data_mut(|d|d.insert_temp(id,(enabled,fg,bg)));
-        if ui.button("Сохранить цвета").clicked(){
-            let status=console_style::save(ps,enabled.then_some((fg,bg))).map(|_|"Применится при новом запуске".to_owned()).unwrap_or_else(|e|e.to_string());
-            ui.ctx().data_mut(|d|d.insert_temp(id.with("status"),status));
-        }
-        if let Some(status)=ui.ctx().data_mut(|d|d.get_temp::<String>(id.with("status"))){ui.weak(status);}
-        ui.weak("Шрифт, материал окна и прозрачность задаются в настройках Windows Terminal или свойств консоли.");
-    });
 }
 impl Setup {
     fn check(&mut self, ctx: &Context) {
@@ -308,13 +273,8 @@ impl Setup {
             ui.horizontal(|ui| {
                 let (row, _) = ui.allocate_exact_size(vec2(184., 32.), Sense::hover());
                 fonts::row(ui.painter(), row, icon, name, ui.visuals().text_color());
-                let open = ui.button("Открыть").clicked();
-                let style = ui.button("Оформление").clicked();
-                if style && matches!(app, App::Cmd | App::PowerShell) {
-                    self.page = 1;
-                    self.console_settings = Some(matches!(app, App::PowerShell));
-                } else if open || style {
-                    if let Err(e) = app.launch(style) {
+                if ui.button("Открыть").clicked() {
+                    if let Err(e) = app.launch() {
                         self.error = true;
                         self.msg = e.to_string();
                     }
@@ -329,7 +289,7 @@ impl Setup {
             "Установить WiRusto"
         });
         ui.weak("Windows 10 / 11 · x64");
-        ui.weak("WiRusto запускается отдельными приложениями. Выход из Windows и перезапуск оболочки не требуются.");
+        ui.weak("Управление приложениями WiRusto для Windows 10 и 11.");
         ui.add_space(14.);
         for (icon, name, desc) in [
             ('\u{e8b7}', "Проводник", "Вкладки, поиск и предпросмотр"),
@@ -372,7 +332,6 @@ impl Setup {
                 &mut self.open_after_install,
                 "Открыть Проводник WiRusto после установки",
             );
-            ui.weak("Копии оригиналов и изменённых ярлыков хранятся в Backup.");
             ui.add_space(8.);
             if ui
                 .add_sized(
@@ -382,7 +341,7 @@ impl Setup {
                             .color(Color32::from_gray(18))
                             .strong(),
                     )
-                    .fill(self.style.accent()),
+                    .fill(Color32::from_rgb(112, 149, 255)),
                 )
                 .clicked()
             {
@@ -404,7 +363,7 @@ impl Setup {
                 "Ярлык панели на рабочем столе при восстановлении",
             );
             if ui.button("Мои приложения").clicked() {
-                self.page = 3;
+                self.page = 2;
             }
             if ui
                 .button("Переключить ярлыки панели задач и «Пуска»")
@@ -518,9 +477,9 @@ impl eframe::App for Setup {
                     self.error = result.is_err();
                     self.msg = result.unwrap_or_else(|e| e.to_string());
                     if !self.error && self.show_apps_after_job {
-                        self.page = 3;
+                        self.page = 2;
                         if self.start_after_job {
-                            if let Err(e) = App::Explorer.launch(false) {
+                            if let Err(e) = App::Explorer.launch() {
                                 self.error = true;
                                 self.msg.push_str(&format!(" Автозапуск: {e}"));
                             }
@@ -529,94 +488,58 @@ impl eframe::App for Setup {
                 }
             }
         }
-        self.style.apply(ctx);
         let visuals = ctx.style().visuals.clone();
-        SidePanel::left("setup-nav")
-            .resizable(false)
-            .exact_width(194.)
-            .frame(
-                Frame::none()
-                    .fill(self.style.surface(visuals.extreme_bg_color))
-                    .inner_margin(16.),
-            )
-            .show(ctx, |ui| {
-                ui.label(RichText::new("WiRusto").size(25.).strong());
-                ui.weak(format!("Установщик {}", env!("CARGO_PKG_VERSION")));
-                ui.add_space(20.);
-                for (i, (icon, title)) in [
-                    ('\u{e91c}', "Установка"),
-                    ('\u{e900}', "Оформление"),
-                    ('\u{e72c}', "Обновления"),
-                    ('\u{e91c}', "Приложения"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 36.],
-                            Button::new(fonts::label(&format!("{icon}   {title}")))
-                                .selected(self.page == i),
-                        )
-                        .clicked()
-                    {
-                        self.page = i;
-                    }
-                }
-            });
         CentralPanel::default()
-            .frame(
-                Frame::none()
-                    .fill(self.style.surface(visuals.panel_fill))
-                    .inner_margin(24.),
-            )
+            .frame(Frame::none().fill(visuals.panel_fill).inner_margin(20.))
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("WiRusto").size(24.).strong());
+                    ui.add_space(6.);
+                    ui.weak(format!("Windows 10 / 11 · {}", env!("CARGO_PKG_VERSION")));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        for (i, (icon, title)) in [
+                            ('\u{e91c}', "Приложения"),
+                            ('\u{e72c}', "Обновления"),
+                            ('\u{e8b7}', "Установка"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let page = [2, 1, 0][i];
+                            if ui
+                                .selectable_label(
+                                    self.page == page,
+                                    fonts::label(&format!("{icon}  {title}")),
+                                )
+                                .clicked()
+                            {
+                                self.page = page;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(8.);
+                ui.separator();
                 if !self.msg.is_empty() {
                     ui.colored_label(
                         if self.error {
                             Color32::LIGHT_RED
                         } else {
-                            self.style.accent()
+                            Color32::from_rgb(112, 149, 255)
                         },
                         &self.msg,
                     );
                     ui.separator();
                 }
                 ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         if self.rx.is_some() {
                             ui.disable();
                         }
                         match self.page {
-                            1 => {
-                                #[cfg(windows)]
-                                if let Some(ps) = self.console_settings {
-                                    if ui.button("← Назад к приложениям").clicked()
-                                    {
-                                        self.console_settings = None;
-                                        self.page = 3;
-                                    }
-                                    ui.heading(if ps {
-                                        "Оформление PowerShell"
-                                    } else {
-                                        "Оформление CMD"
-                                    });
-                                    terminal_style(ui, ps);
-                                    return;
-                                }
-                                ui.heading("Оформление установщика");
-                                self.style.panel(ui, "setup");
-                                #[cfg(windows)]
-                                {
-                                    ui.separator();
-                                    ui.heading("Консоли");
-                                    terminal_style(ui, false);
-                                    terminal_style(ui, true);
-                                }
-                            }
-                            2 => self.update_page(ui, ctx),
-                            3 => self.apps_page(ui, ctx),
+                            1 => self.update_page(ui, ctx),
+                            2 => self.apps_page(ui, ctx),
                             _ => self.install_page(ui, ctx),
                         }
                     });
@@ -653,10 +576,9 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.set_visuals(visuals);
             let mut app = Setup {
                 remove: installed(),
-                page: if installed() { 3 } else { 0 },
+                page: if installed() { 2 } else { 0 },
                 desktop: true,
                 open_after_install: true,
-                style: appearance::Appearance::load("setup"),
                 ..Default::default()
             };
             app.check(&cc.egui_ctx);
