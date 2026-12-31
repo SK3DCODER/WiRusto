@@ -2,7 +2,7 @@
 use sha2::{Digest, Sha256};
 use std::{io, process::Command};
 
-const HOST: &str = "https://raw.githubusercontent.com/SK3DCODER/WiRusto/wirusto-releases";
+const HOST: &str = "https://raw.githubusercontent.com/SK3DCODER/WiRusto/main/release-catalog";
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
