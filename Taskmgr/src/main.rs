@@ -1,14 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+#[path = "../../shared/appearance.rs"]
+mod appearance;
+#[path = "../../shared/caption.rs"]
+mod caption;
+#[path = "../../shared/fonts.rs"]
+mod fonts;
 mod icons;
 mod model;
 mod other_tabs;
 mod perf_tab;
 mod process_tab;
-mod props_dialog;
 mod settings;
 mod theme;
+#[cfg(windows)]
+mod windows;
 
 fn main() -> eframe::Result {
     let icon = eframe::egui::IconData {
@@ -17,10 +24,12 @@ fn main() -> eframe::Result {
         height: 64,
     };
     eframe::run_native(
-        "Диспетчер задач",
+        "Диспетчер задач WiRusto",
         eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
-                .with_inner_size([920.0, 620.0])
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_inner_size([1024.0, 660.0])
                 .with_min_inner_size([680.0, 440.0])
                 .with_icon(icon),
             ..Default::default()

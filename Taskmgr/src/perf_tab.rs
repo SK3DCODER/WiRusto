@@ -1,155 +1,314 @@
+use crate::{
+    app::TaskManager,
+    model::{fmt_uptime, speed},
+    theme::Palette,
+};
+use eframe::egui::*;
 use std::collections::VecDeque;
-use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
-use sysinfo::System;
-use crate::model::{fmt_gb, fmt_uptime, History};
-use crate::settings::Lang;
-use crate::theme::Palette;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum PerfItem {
-    Cpu,
-    Memory,
-}
-
-pub fn show(
-    ui: &mut egui::Ui,
-    sys: &System,
-    hist: &History,
-    selected: &mut PerfItem,
-    proc_count: usize,
-    lang: Lang,
-    pal: Palette,
+fn graph(
+    ui: &Ui,
+    r: Rect,
+    data: &VecDeque<f32>,
+    color: Color32,
+    scale: f32,
+    grid: bool,
+    p: Palette,
 ) {
-    let total_w = ui.available_width();
-    let total_h = ui.available_height();
-    let side_w = 220.0;
-
-    let cpu_pct = sys.global_cpu_usage();
-    let cpu_brand = sys.cpus().first().map(|c| c.brand()).unwrap_or("CPU");
-    let cpu_freq = sys.cpus().first().map(|c| c.frequency()).unwrap_or(0) as f64 / 1000.0;
-    let total_mem = sys.total_memory();
-    let used_mem = sys.used_memory();
-    let mem_pct = if total_mem > 0 { used_mem as f32 * 100.0 / total_mem as f32 } else { 0.0 };
-
-    let blue = Color32::from_rgb(17, 125, 187);
-    let purple = Color32::from_rgb(139, 18, 174);
-
-    let (full_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
-    let side_rect = Rect::from_min_size(full_rect.min, Vec2::new(side_w, total_h));
-    let main_rect = Rect::from_min_max(Pos2::new(full_rect.left() + side_w, full_rect.top()), full_rect.max);
-
-    let p = ui.painter();
-    p.rect_filled(full_rect, 0.0, pal.bg);
-    p.line_segment(
-        [Pos2::new(side_rect.right(), side_rect.top()), Pos2::new(side_rect.right(), side_rect.bottom())],
-        Stroke::new(1.0, pal.border),
+    let painter = ui
+        .painter()
+        .with_clip_rect(ui.clip_rect().intersect(r.expand(1.)));
+    painter.rect_filled(
+        r,
+        0.,
+        if p.dark {
+            Color32::from_gray(57)
+        } else {
+            Color32::WHITE
+        },
     );
-
-    let cards = [
-        (
-            PerfItem::Cpu,
-            lang.t("ЦП", "CPU"),
-            format!("{cpu_pct:.0}%  {cpu_freq:.2} {}", lang.t("ГГц", "GHz")).replace('.', ","),
-            blue,
-            &hist.cpu,
-        ),
-        (
-            PerfItem::Memory,
-            lang.t("Память", "Memory"),
-            format!("{}/{} {} ({mem_pct:.0}%)", fmt_gb(used_mem), fmt_gb(total_mem), lang.t("ГБ", "GB")),
-            purple,
-            &hist.mem,
-        ),
-    ];
-
-    for (idx, (id, title, sub, color, data)) in cards.iter().enumerate() {
-        let cr = Rect::from_min_size(
-            Pos2::new(side_rect.left() + 4.0, side_rect.top() + 8.0 + idx as f32 * 68.0),
-            Vec2::new(side_w - 8.0, 62.0),
-        );
-        let resp = ui.interact(cr, ui.id().with(title), Sense::click());
-        if resp.clicked() {
-            *selected = *id;
-        }
-        if *selected == *id {
-            p.rect_filled(cr, 0.0, pal.sidebar_sel);
-        } else if resp.hovered() {
-            p.rect_filled(cr, 0.0, pal.hover);
-        }
-        let mini = Rect::from_min_size(Pos2::new(cr.left() + 8.0, cr.top() + 10.0), Vec2::new(56.0, 42.0));
-        draw_graph(p, mini, data, *color, pal, false);
-        p.text(Pos2::new(mini.right() + 10.0, cr.top() + 14.0), Align2::LEFT_TOP, *title, FontId::proportional(14.0), pal.text);
-        p.text(Pos2::new(mini.right() + 10.0, cr.top() + 34.0), Align2::LEFT_TOP, sub, FontId::proportional(11.0), pal.text_dim);
-    }
-
-    let pad = 20.0;
-    let inner = main_rect.shrink(pad);
-    let (title, right_label, color, data) = match *selected {
-        PerfItem::Cpu => (lang.t("ЦП", "CPU"), cpu_brand.to_owned(), blue, &hist.cpu),
-        PerfItem::Memory => (lang.t("Память", "Memory"), format!("{} {}", fmt_gb(total_mem), lang.t("ГБ", "GB")), purple, &hist.mem),
-    };
-
-    p.text(Pos2::new(inner.left(), inner.top()), Align2::LEFT_TOP, title, FontId::proportional(24.0), pal.text);
-    p.text(Pos2::new(inner.right(), inner.top() + 8.0), Align2::RIGHT_TOP, right_label, FontId::proportional(14.0), pal.text);
-
-    p.text(Pos2::new(inner.left(), inner.top() + 40.0), Align2::LEFT_TOP, lang.t("Используется %", "% Utilization"), FontId::proportional(11.0), pal.text_dim);
-    p.text(Pos2::new(inner.right(), inner.top() + 40.0), Align2::RIGHT_TOP, "100%", FontId::proportional(11.0), pal.text_dim);
-
-    let graph_h = (inner.height() - 220.0).max(160.0);
-    let graph_rect = Rect::from_min_size(Pos2::new(inner.left(), inner.top() + 56.0), Vec2::new(inner.width(), graph_h));
-    draw_graph(p, graph_rect, data, color, pal, true);
-
-    p.text(Pos2::new(graph_rect.left(), graph_rect.bottom() + 4.0), Align2::LEFT_TOP, lang.t("60 секунд", "60 seconds"), FontId::proportional(11.0), pal.text_dim);
-    p.text(Pos2::new(graph_rect.right(), graph_rect.bottom() + 4.0), Align2::RIGHT_TOP, "0", FontId::proportional(11.0), pal.text_dim);
-
-    let sy = graph_rect.bottom() + 28.0;
-    match *selected {
-        PerfItem::Cpu => {
-            draw_stat(p, inner.left(), sy, lang.t("Использование", "Utilization"), &format!("{cpu_pct:.0}%"), pal);
-            draw_stat(p, inner.left() + 140.0, sy, lang.t("Скорость", "Speed"), &format!("{cpu_freq:.2} {}", lang.t("ГГц", "GHz")).replace('.', ","), pal);
-            draw_stat(p, inner.left(), sy + 56.0, lang.t("Процессы", "Processes"), &proc_count.to_string(), pal);
-            draw_stat(p, inner.left() + 140.0, sy + 56.0, lang.t("Логических ЦП", "Logical processors"), &sys.cpus().len().to_string(), pal);
-            draw_stat(p, inner.left(), sy + 112.0, lang.t("Время работы", "Up time"), &fmt_uptime(System::uptime()), pal);
-        }
-        PerfItem::Memory => {
-            draw_stat(p, inner.left(), sy, lang.t("Используется", "In use"), &format!("{} {}", fmt_gb(used_mem), lang.t("ГБ", "GB")), pal);
-            draw_stat(p, inner.left() + 150.0, sy, lang.t("Доступно", "Available"), &format!("{} {}", fmt_gb(total_mem.saturating_sub(used_mem)), lang.t("ГБ", "GB")), pal);
-            draw_stat(p, inner.left(), sy + 56.0, lang.t("Всего", "Total"), &format!("{} {}", fmt_gb(total_mem), lang.t("ГБ", "GB")), pal);
-            draw_stat(p, inner.left() + 150.0, sy + 56.0, lang.t("Загрузка", "Usage"), &format!("{mem_pct:.0}%"), pal);
-        }
-    }
-}
-
-fn draw_stat(p: &egui::Painter, x: f32, y: f32, label: &str, val: &str, pal: Palette) {
-    p.text(Pos2::new(x, y), Align2::LEFT_TOP, label, FontId::proportional(11.0), pal.text_dim);
-    p.text(Pos2::new(x, y + 16.0), Align2::LEFT_TOP, val, FontId::proportional(20.0), pal.text);
-}
-
-fn draw_graph(p: &egui::Painter, rect: Rect, data: &VecDeque<f32>, color: Color32, pal: Palette, grid: bool) {
-    p.rect_filled(rect, 0.0, pal.bg);
     if grid {
-        let gcol = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if pal.dark { 45 } else { 35 });
+        for i in 1..12 {
+            painter.vline(
+                r.left() + i as f32 * r.width() / 12.,
+                r.y_range(),
+                Stroke::new(1_f32, p.border),
+            );
+        }
         for i in 1..10 {
-            let x = rect.left() + rect.width() * i as f32 / 10.0;
-            p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0, gcol));
-            let y = rect.top() + rect.height() * i as f32 / 10.0;
-            p.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(1.0, gcol));
+            painter.hline(
+                r.x_range(),
+                r.top() + i as f32 * r.height() / 10.,
+                Stroke::new(1_f32, p.border),
+            );
         }
     }
-    if data.len() >= 2 {
-        let step = rect.width() / (data.len() - 1) as f32;
-        let mut pts: Vec<Pos2> = Vec::with_capacity(data.len());
-        for (i, v) in data.iter().enumerate() {
-            let x = rect.left() + i as f32 * step;
-            let y = rect.bottom() - (v.clamp(0.0, 100.0) / 100.0) * rect.height();
-            pts.push(Pos2::new(x, y));
+    let mut points = Vec::with_capacity(60);
+    for i in 0usize..60 {
+        let val = i.checked_sub(60 - data.len()).map_or(0., |n| data[n]);
+        let pt = pos2(
+            r.left() + r.width() * i as f32 / 59.,
+            r.bottom() - r.height() * (val / scale).clamp(0., 1.),
+        );
+        if let Some(&prev) = points.last() {
+            let prev: Pos2 = prev;
+            if pt.y < r.bottom() || prev.y < r.bottom() {
+                painter.add(Shape::convex_polygon(
+                    vec![prev, pt, pos2(pt.x, r.bottom()), pos2(prev.x, r.bottom())],
+                    color.gamma_multiply(0.28),
+                    Stroke::NONE,
+                ));
+            }
         }
-        let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if pal.dark { 45 } else { 28 });
-        let mut poly = pts.clone();
-        poly.push(Pos2::new(rect.right(), rect.bottom()));
-        poly.push(Pos2::new(rect.left(), rect.bottom()));
-        p.add(Shape::convex_polygon(poly, fill, Stroke::NONE));
-        p.add(Shape::line(pts, Stroke::new(if grid { 1.4 } else { 1.0 }, color)));
+        points.push(pt);
     }
-    p.rect_stroke(rect, 0.0, Stroke::new(1.0, color));
+    painter.add(Shape::line(points, Stroke::new(1.4_f32, color)));
+    painter.rect_stroke(r, 0., Stroke::new(1_f32, color));
+}
+impl TaskManager {
+    pub fn performance(&mut self, ui: &mut Ui, p: Palette) {
+        let titles = [
+            self.tr("ЦП", "CPU"),
+            self.tr("Память", "Memory"),
+            self.tr("Диск", "Disk"),
+            self.tr("Сеть", "Network"),
+        ];
+        let colors = if p.dark {
+            [
+                Color32::from_rgb(90, 201, 233),
+                Color32::from_rgb(160, 156, 255),
+                Color32::from_rgb(137, 212, 105),
+                Color32::from_rgb(245, 146, 188),
+            ]
+        } else {
+            [
+                Color32::from_rgb(32, 130, 175),
+                Color32::from_rgb(126, 68, 186),
+                Color32::from_rgb(68, 143, 33),
+                Color32::from_rgb(196, 78, 128),
+            ]
+        };
+        let current = self
+            .hist
+            .samples
+            .each_ref()
+            .map(|s| s.back().copied().unwrap_or_default());
+        let scale = |i: usize| {
+            if i < 2 {
+                100.
+            } else {
+                self.hist.samples[i].iter().copied().fold(1024., f32::max) * 1.1
+            }
+        };
+        let freq = self
+            .sys
+            .cpus()
+            .first()
+            .map_or(0., |c| c.frequency() as f32 / 1000.);
+        let total = self.sys.total_memory() as f32 / 1073741824.;
+        let used = self.sys.used_memory() as f32 / 1073741824.;
+        let values = [
+            format!("{:.0}%  {freq:.2} GHz", current[0]),
+            format!("{used:.1}/{total:.1} GB  ({:.0}%)", current[1]),
+            speed(current[2]),
+            speed(current[3]),
+        ];
+        let (bounds, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let width = (bounds.width() * 0.28).clamp(174., 212.);
+        for i in 0..4 {
+            let r =
+                Rect::from_min_size(bounds.min + vec2(0., i as f32 * 63. + 4.), vec2(width, 61.));
+            let response = ui.interact(r, ui.id().with(i), Sense::click());
+            if response.clicked() {
+                self.perf = i
+            }
+            if response.hovered() || self.perf == i {
+                ui.painter()
+                    .rect_filled(r, 4., if self.perf == i { p.selected } else { p.hover });
+            }
+            graph(
+                ui,
+                Rect::from_min_size(r.min + vec2(7., 10.), vec2(53., 41.)),
+                &self.hist.samples[i],
+                colors[i],
+                scale(i),
+                false,
+                p,
+            );
+            let paint = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+            paint.text(
+                r.min + vec2(69., 10.),
+                Align2::LEFT_TOP,
+                titles[i],
+                FontId::proportional(15.),
+                p.text,
+            );
+            paint.text(
+                r.min + vec2(69., 33.),
+                Align2::LEFT_TOP,
+                &values[i],
+                FontId::proportional(12.),
+                p.dim,
+            );
+        }
+        let i = self.perf;
+        let main = Rect::from_min_max(
+            bounds.min + vec2(width + 21., 10.),
+            bounds.max - vec2(12., 8.),
+        );
+        let paint = ui.painter();
+        let t = paint.text(
+            main.min,
+            Align2::LEFT_TOP,
+            titles[i],
+            FontId::proportional(26.),
+            p.text,
+        );
+        let detail = match i {
+            0 => self.sys.cpus().first().map_or("", |c| c.brand()).to_owned(),
+            1 => format!("{total:.1} GB"),
+            2 => self.tr("Ввод-вывод процессов", "Process I/O").into(),
+            _ => self.tr("Все адаптеры", "All adapters").into(),
+        };
+        paint
+            .with_clip_rect(Rect::from_min_max(
+                pos2(t.right() + 8., main.top()),
+                main.max,
+            ))
+            .text(
+                main.right_top() + vec2(0., 14.),
+                Align2::RIGHT_CENTER,
+                detail,
+                FontId::proportional(13.),
+                p.text,
+            );
+        let r = Rect::from_min_max(main.min + vec2(0., 55.), main.max - vec2(0., 129.));
+        paint.text(
+            r.min - vec2(0., 5.),
+            Align2::LEFT_BOTTOM,
+            if i < 2 {
+                self.tr("Использование", "Utilization")
+            } else {
+                self.tr("Скорость передачи", "Transfer rate")
+            },
+            FontId::proportional(12.),
+            p.dim,
+        );
+        paint.text(
+            r.right_top() - vec2(0., 5.),
+            Align2::RIGHT_BOTTOM,
+            if i < 2 {
+                "100%".into()
+            } else {
+                speed(scale(i))
+            },
+            FontId::proportional(12.),
+            p.dim,
+        );
+        if i == 0 {
+            let response = ui.interact(r, ui.id().with("cpu_graph"), Sense::click());
+            if response.double_clicked() {
+                self.logical = !self.logical;
+            }
+            let mut choice = self.logical;
+            response.context_menu(|ui| {
+                for (logical, name) in [
+                    (false, self.tr("Общая нагрузка", "Overall utilization")),
+                    (true, self.tr("Логические процессоры", "Logical processors")),
+                ] {
+                    if ui.selectable_label(choice == logical, name).clicked() {
+                        choice = logical;
+                        ui.close_menu();
+                    }
+                }
+            });
+            self.logical = choice;
+        }
+        if i == 0 && self.logical && !self.cores.is_empty() {
+            let n = self.cores.len();
+            let cols = ((n as f32 * r.aspect_ratio()).sqrt().round() as usize).clamp(1, n);
+            let size = r.size() / vec2(cols as f32, n.div_ceil(cols) as f32);
+            for (index, data) in self.cores.iter().enumerate() {
+                let cell = Rect::from_min_size(
+                    r.min + size * vec2((index % cols) as f32, (index / cols) as f32),
+                    size,
+                )
+                .shrink(1.5);
+                graph(ui, cell, data, colors[0], 100., cell.width() > 95., p);
+                if ui.rect_contains_pointer(cell) {
+                    show_tooltip_at_pointer(
+                        ui.ctx(),
+                        ui.layer_id(),
+                        ui.id().with("cpu_tip"),
+                        |ui| {
+                            ui.label(format!(
+                                "{} {index} · {:.1}%",
+                                titles[0],
+                                data.back().copied().unwrap_or_default()
+                            ));
+                        },
+                    );
+                }
+            }
+        } else {
+            graph(ui, r, &self.hist.samples[i], colors[i], scale(i), true, p);
+        }
+        paint.text(
+            r.left_bottom() + vec2(0., 3.),
+            Align2::LEFT_TOP,
+            self.tr("Последние 60 замеров", "Last 60 samples"),
+            FontId::proportional(12.),
+            p.dim,
+        );
+        let fields = match i {
+            0 => vec![
+                (
+                    self.tr("Использование", "Utilization"),
+                    format!("{:.0}%", current[0]),
+                ),
+                (self.tr("Скорость", "Speed"), format!("{freq:.2} GHz")),
+                (
+                    self.tr("Процессы", "Processes"),
+                    self.rows.len().to_string(),
+                ),
+                (
+                    self.tr("Время работы", "Up time"),
+                    fmt_uptime(sysinfo::System::uptime()),
+                ),
+                (
+                    self.tr("Логические ЦП", "Logical CPUs"),
+                    self.sys.cpus().len().to_string(),
+                ),
+            ],
+            1 => vec![
+                (self.tr("Используется", "In use"), format!("{used:.1} GB")),
+                (
+                    self.tr("Доступно", "Available"),
+                    format!("{:.1} GB", self.sys.available_memory() as f32 / 1073741824.),
+                ),
+                (self.tr("Загрузка", "Usage"), format!("{:.0}%", current[1])),
+            ],
+            _ => vec![
+                (self.tr("Сейчас", "Current"), values[i].clone()),
+                (self.tr("Пик", "Peak"), speed(scale(i) / 1.1)),
+            ],
+        };
+        for (j, (title, val)) in fields.iter().enumerate() {
+            let pos =
+                r.left_bottom() + vec2((j % 3) as f32 * r.width() / 3., 26. + (j / 3) as f32 * 50.);
+            paint.text(
+                pos,
+                Align2::LEFT_TOP,
+                title,
+                FontId::proportional(12.),
+                p.dim,
+            );
+            paint.text(
+                pos + vec2(0., 16.),
+                Align2::LEFT_TOP,
+                val,
+                FontId::proportional(if r.width() > 480. { 19. } else { 15. }),
+                p.text,
+            );
+        }
+    }
 }

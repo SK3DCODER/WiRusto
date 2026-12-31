@@ -1,370 +1,587 @@
-use std::collections::HashSet;
-use std::time::{Duration, Instant};
-use eframe::egui::{self, Align2, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, Vec2};
-use sysinfo::{Pid, System};
 use crate::{
+    fonts::{self, label},
     icons::IconCache,
-    model::{self, History, SortCol},
-    other_tabs,
-    perf_tab::{self, PerfItem},
-    process_tab,
-    props_dialog::{self, PropsDialog},
+    model::{self, History, Proc, Service, Sort, Startup},
     settings::{self, Lang, Rate},
-    theme::{self, Palette},
+    theme::{glyph, Palette},
 };
+use eframe::egui::*;
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+use sysinfo::{Networks, Pid, ProcessesToUpdate, System, Users};
 
-const TABS_RU: [&str; 7] = [
-    "Процессы",
-    "Производительность",
-    "Журнал приложений",
-    "Автозагрузка",
-    "Пользователи",
-    "Подробности",
-    "Службы",
+const PAGES: [(char, &str, &str); 8] = [
+    ('\u{e910}', "Процессы", "Processes"),
+    ('\u{e911}', "Производительность", "Performance"),
+    ('\u{e90d}', "Журнал приложений", "App history"),
+    ('\u{e912}', "Автозагрузка", "Startup apps"),
+    ('\u{e90f}', "Пользователи", "Users"),
+    ('\u{e913}', "Подробности", "Details"),
+    ('\u{e90e}', "Службы", "Services"),
+    ('\u{e900}', "Параметры", "Settings"),
 ];
-
-const TABS_EN: [&str; 7] = [
-    "Processes",
-    "Performance",
-    "App history",
-    "Startup",
-    "Users",
-    "Details",
-    "Services",
-];
-
 pub struct TaskManager {
-    sys: System,
-    rows: Vec<model::Proc>,
-    services: Vec<model::ServiceRow>,
-    startup: Vec<model::StartupRow>,
-    startup_sel: Option<usize>,
-    bios_secs: Option<f32>,
-    hist_cleared: bool,
-    hist: History,
-    tab: usize,
-    perf_item: PerfItem,
-    selected: Option<Pid>,
-    expanded: HashSet<String>,
-    icons: IconCache,
-    col_widths: [f32; 5],
-    sort_col: SortCol,
-    sort_desc: bool,
-    rate: Rate,
-    dark: bool,
-    lang: Lang,
-    settings_open: bool,
-    run_open: bool,
-    run_cmd: String,
-    props_dlg: Option<PropsDialog>,
+    pub appearance_open: bool,
+    pub appearance: crate::appearance::Appearance,
+    pub sys: System,
+    users: Users,
+    net: Networks,
+    pub rows: Vec<Proc>,
+    pub hist: History,
+    pub icons: IconCache,
+    pub services: Vec<Service>,
+    pub startup: Vec<Startup>,
+    pub service: Option<String>,
+    pub tab: usize,
+    pub perf: usize,
+    pub logical: bool,
+    pub cores: Vec<std::collections::VecDeque<f32>>,
+    pub expanded: bool,
+    pub search: String,
+    pub selected: Option<(Pid, u64)>,
+    pub sort: Sort,
+    pub desc: bool,
+    pub collapsed: [bool; 3],
+    pub groups: std::collections::HashSet<String>,
+    pub widths: [f32; 4],
+    pub lang: Lang,
+    pub rate: Rate,
+    pub dark: bool,
+    pub always_top: bool,
+    pub error: String,
+    pub confirm: Option<(Pid, u64, String)>,
+    pub run: Option<String>,
     last: Instant,
+    pub force: bool,
+    #[cfg(windows)]
+    times: Option<[u64; 3]>,
+    first: bool,
+    inventory: Instant,
 }
-
 impl TaskManager {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::setup_fonts(&cc.egui_ctx);
+        fonts::install(&cc.egui_ctx);
         let (rate, dark, lang) = settings::load();
-        let pal = Palette::get(dark);
-        theme::apply_visuals(&cc.egui_ctx, pal);
-
-        let mut sys = model::init_system();
-        let mut rows = model::read_processes(&mut sys, 1.0);
-        model::sort_processes(&mut rows, SortCol::Name, false);
-        let services = model::read_services();
-        let startup = model::read_startup();
-        let bios_secs = model::read_bios_time_secs();
-        let mut hist = History::new();
-        let mem_pct = if sys.total_memory() > 0 {
-            sys.used_memory() as f32 * 100.0 / sys.total_memory() as f32
-        } else {
-            0.0
-        };
-        hist.push(model::read_cpu_pct(&sys, &rows), mem_pct, 0.0);
-
-        Self {
-            sys,
-            rows,
-            services,
-            startup,
-            startup_sel: None,
-            bios_secs,
-            hist_cleared: false,
-            hist,
-            tab: 0,
-            perf_item: PerfItem::Cpu,
-            selected: None,
-            expanded: HashSet::new(),
+        let mut app = Self {
+            appearance_open: std::env::args_os().skip(1).any(|arg| arg == "--appearance"),
+            appearance: crate::appearance::Appearance::load("taskmgr"),
+            sys: System::new(),
+            users: Users::new_with_refreshed_list(),
+            net: Networks::new_with_refreshed_list(),
+            rows: vec![],
+            hist: History::default(),
             icons: IconCache::new(),
-            col_widths: [110.0, 78.0, 96.0, 88.0, 88.0],
-            sort_col: SortCol::Name,
-            sort_desc: false,
+            services: vec![],
+            startup: vec![],
+            service: None,
+            tab: 0,
+            perf: 0,
+            logical: false,
+            cores: Vec::new(),
+            expanded: false,
+            search: String::new(),
+            selected: None,
+            sort: Sort::Name,
+            desc: false,
+            collapsed: [false; 3],
+            groups: Default::default(),
+            widths: [108., 81., 103., 113.],
+            lang,
             rate,
             dark,
-            lang,
-            settings_open: false,
-            run_open: false,
-            run_cmd: String::new(),
-            props_dlg: None,
+            always_top: false,
+            error: String::new(),
+            confirm: None,
+            run: None,
             last: Instant::now(),
+            force: true,
+            #[cfg(windows)]
+            times: None,
+            first: true,
+            inventory: Instant::now(),
+        };
+        app.refresh(&cc.egui_ctx);
+        app
+    }
+    pub fn tr(&self, ru: &'static str, en: &'static str) -> &'static str {
+        self.lang.t(ru, en)
+    }
+    fn title(&self, i: usize) -> &'static str {
+        self.tr(PAGES[i].1, PAGES[i].2)
+    }
+    pub fn change(&mut self, i: usize) {
+        if i != self.tab {
+            self.search.clear();
+            self.error.clear();
+            self.tab = i;
+            self.selected = None;
+            self.service = None;
+            self.force = true;
         }
     }
-
-    fn refresh(&mut self, ctx: &egui::Context) {
-        let interval = Duration::from_secs_f32(self.rate.seconds());
-        let elapsed = self.last.elapsed();
-        if elapsed >= interval {
-            self.sys.refresh_cpu_all();
-            self.sys.refresh_memory();
-            self.rows = model::read_processes(&mut self.sys, elapsed.as_secs_f32());
-            model::sort_processes(&mut self.rows, self.sort_col, self.sort_desc);
-            let mem_pct = if self.sys.total_memory() > 0 {
-                self.sys.used_memory() as f32 * 100.0 / self.sys.total_memory() as f32
-            } else {
-                0.0
-            };
-            self.hist.push(model::read_cpu_pct(&self.sys, &self.rows), mem_pct, 0.0);
-            self.last = Instant::now();
-        }
-        ctx.request_repaint_after(interval);
+    pub fn report(&mut self, r: io::Result<()>) {
+        self.error = r.err().map(|e| e.to_string()).unwrap_or_default()
     }
-}
-
-impl eframe::App for TaskManager {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.refresh(ctx);
-        let pal = Palette::get(self.dark);
-        theme::apply_visuals(ctx, pal);
-
-        egui::TopBottomPanel::top("menu")
-            .frame(Frame::none().fill(pal.bg).inner_margin(Margin::symmetric(6.0, 2.0)))
-            .show_separator_line(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let v = ui.visuals_mut();
-                    v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                    v.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
-                    v.widgets.inactive.bg_stroke = Stroke::NONE;
-                    v.widgets.hovered.weak_bg_fill = pal.hover;
-                    v.widgets.hovered.bg_fill = pal.hover;
-                    v.widgets.hovered.bg_stroke = Stroke::NONE;
-                    v.widgets.active.weak_bg_fill = pal.selected;
-                    v.widgets.active.bg_fill = pal.selected;
-                    v.widgets.active.bg_stroke = Stroke::NONE;
-                    v.widgets.open.weak_bg_fill = pal.selected;
-                    v.widgets.open.bg_fill = pal.selected;
-                    v.widgets.open.bg_stroke = Stroke::NONE;
-                    ui.menu_button(self.lang.t("Файл", "File"), |ui| {
-                        if ui.button(self.lang.t("Выполнить новую задачу", "Run new task")).clicked() {
-                            self.run_open = true;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        if ui.button(self.lang.t("Выход", "Exit")).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                    ui.menu_button(self.lang.t("Параметры", "Options"), |ui| {
-                        if ui.button(self.lang.t("Настройки", "Settings")).clicked() {
-                            self.settings_open = true;
-                            ui.close_menu();
-                        }
-                    });
-                    ui.menu_button(self.lang.t("Вид", "View"), |ui| {
-                        if ui.button(self.lang.t("Обновить сейчас", "Refresh now")).clicked() {
-                            self.last = Instant::now() - Duration::from_secs(60);
-                            ui.close_menu();
-                        }
-                    });
-                });
-            });
-
-        egui::TopBottomPanel::top("tabs")
-            .frame(Frame::none().fill(pal.bg).inner_margin(Margin { left: 4.0, right: 4.0, top: 4.0, bottom: 0.0 }))
-            .show_separator_line(false)
-            .show(ctx, |ui| {
-                let h = 26.0;
-                let w = ui.available_width();
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-                let p = ui.painter();
-                let mut x = rect.left();
-                let tabs = if self.lang == Lang::Ru { &TABS_RU } else { &TABS_EN };
-                for (i, label) in tabs.iter().enumerate() {
-                    let galley = p.layout_no_wrap((*label).to_owned(), FontId::proportional(12.0), pal.text);
-                    let tw = galley.size().x + 18.0;
-                    let active = self.tab == i;
-                    let tr = Rect::from_min_max(
-                        Pos2::new(x, if active { rect.top() } else { rect.top() + 3.0 }),
-                        Pos2::new(x + tw, rect.bottom()),
-                    );
-                    let resp = ui.interact(tr, ui.id().with(label), Sense::click());
-                    if resp.clicked() {
-                        self.tab = i;
-                    }
-                    let bg = if active { pal.bg } else if resp.hovered() { pal.hover } else { pal.tab_inactive };
-                    p.rect_filled(tr, 0.0, bg);
-                    p.line_segment([tr.left_top(), tr.right_top()], Stroke::new(1.0, pal.border));
-                    p.line_segment([tr.left_top(), tr.left_bottom()], Stroke::new(1.0, pal.border));
-                    p.line_segment([tr.right_top(), tr.right_bottom()], Stroke::new(1.0, pal.border));
-                    if !active {
-                        p.line_segment([tr.left_bottom(), tr.right_bottom()], Stroke::new(1.0, pal.border));
-                    }
-                    p.text(tr.center(), Align2::CENTER_CENTER, *label, FontId::proportional(12.0), pal.text);
-                    x += tw;
-                }
-                p.line_segment([Pos2::new(x, rect.bottom()), Pos2::new(rect.right(), rect.bottom())], Stroke::new(1.0, pal.border));
-            });
-
-        egui::TopBottomPanel::bottom("bottom")
-            .frame(Frame::none().fill(pal.bar_bg).inner_margin(Margin::symmetric(10.0, 8.0)))
-            .show_separator_line(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        pal.text_dim,
-                        format!(
-                            "{}: {}   {}: {:.0} {}",
-                            self.lang.t("Процессов", "Processes"),
-                            self.rows.len(),
-                            self.lang.t("Обновление", "Refresh"),
-                            self.rate.seconds(),
-                            self.lang.t("с", "s")
-                        ),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let show_kill = self.tab == 0 || self.tab == 5;
-                        if show_kill {
-                            let enabled = self.selected.is_some();
-                            let btn = egui::Button::new(
-                                egui::RichText::new(self.lang.t("Снять задачу", "End task"))
-                                    .color(if enabled { pal.text } else { pal.btn_disabled_text }),
-                            )
-                            .fill(pal.btn_bg)
-                            .stroke(Stroke::new(1.0, pal.btn_border))
-                            .rounding(0.0)
-                            .min_size(Vec2::new(88.0, 21.0));
-                            if ui.add_enabled(enabled, btn).clicked() {
-                                if let Some(pid) = self.selected.take() {
-                                    model::end_process(&mut self.sys, pid);
-                                    self.rows.retain(|r| r.pid != pid);
-                                    self.last = Instant::now() - Duration::from_secs(60);
-                                }
-                            }
-                        } else if self.tab == 3 {
-                            let enabled = self.startup_sel.is_some();
-                            let lbl = match self.startup_sel.and_then(|i| self.startup.get(i)) {
-                                Some(it) if !it.enabled => self.lang.t("Включить", "Enable"),
-                                _ => self.lang.t("Отключить", "Disable"),
-                            };
-                            let btn = egui::Button::new(
-                                egui::RichText::new(lbl)
-                                    .color(if enabled { pal.text } else { pal.btn_disabled_text }),
-                            )
-                            .fill(pal.btn_bg)
-                            .stroke(Stroke::new(1.0, pal.btn_border))
-                            .rounding(0.0)
-                            .min_size(Vec2::new(88.0, 21.0));
-                            if ui.add_enabled(enabled, btn).clicked() {
-                                if let Some(i) = self.startup_sel {
-                                    if let Some(it) = self.startup.get_mut(i) {
-                                        it.enabled = !it.enabled;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
-            });
-
-        egui::CentralPanel::default()
-            .frame(Frame::none().fill(pal.bg).inner_margin(Margin::same(0.0)))
-            .show(ctx, |ui| {
-                let cpu_pct = model::read_cpu_pct(&self.sys, &self.rows);
-                let mem_pct = if self.sys.total_memory() > 0 {
-                    self.sys.used_memory() as f32 * 100.0 / self.sys.total_memory() as f32
-                } else {
-                    0.0
-                };
+    pub fn current(&self) -> Option<&Proc> {
+        let key = self.selected?;
+        self.rows.iter().find(|p| (p.pid, p.start) == key)
+    }
+    pub fn end(&mut self) {
+        if let Some(p) = self.current() {
+            if p.pid.as_u32() <= 4 || p.pid.as_u32() == std::process::id() {
+                self.error = self
+                    .tr("Завершение недоступно", "End task unavailable")
+                    .into();
+                return;
+            }
+            self.confirm = Some((p.pid, p.start, p.name.clone()));
+        }
+    }
+    fn refresh(&mut self, ctx: &Context) {
+        let elapsed = self.last.elapsed().as_secs_f32();
+        let interval = if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.rate.seconds().max(4.)
+        } else {
+            self.rate.seconds()
+        };
+        let due = self.force || elapsed >= interval;
+        if due {
+            if self.force || self.inventory.elapsed().as_secs() >= 10 {
+                #[cfg(windows)]
                 match self.tab {
-                    0 => {
-                        let prev_col = self.sort_col;
-                        let prev_desc = self.sort_desc;
-                        process_tab::show(
-                            ui,
-                            &self.rows,
-                            process_tab::Totals { cpu_pct, mem_pct, disk_pct: 0.0 },
-                            &mut self.selected,
-                            &mut self.expanded,
-                            &mut self.icons,
-                            &mut self.col_widths,
-                            &mut self.sort_col,
-                            &mut self.sort_desc,
-                            self.lang,
-                            pal,
-                        );
-                        if prev_col != self.sort_col || prev_desc != self.sort_desc {
-                            model::sort_processes(&mut self.rows, self.sort_col, self.sort_desc);
-                        }
-                        if let Some(pid_u32) = ctx.data_mut(|d| d.remove_temp::<u32>(egui::Id::new("ctx_kill"))) {
-                            let pid = Pid::from_u32(pid_u32);
-                            model::end_process(&mut self.sys, pid);
-                            self.rows.retain(|r| r.pid != pid);
-                            if self.selected == Some(pid) { self.selected = None; }
-                            self.last = Instant::now() - Duration::from_secs(60);
-                        }
-                        if let Some((pid_u32, name, path)) =
-                            ctx.data_mut(|d| d.remove_temp::<(u32, String, std::path::PathBuf)>(egui::Id::new("ctx_props")))
-                        {
-                            self.props_dlg = Some(PropsDialog::open(Pid::from_u32(pid_u32), name, path));
-                        }
-                    }
-                    1 => perf_tab::show(ui, &self.sys, &self.hist, &mut self.perf_item, self.rows.len(), self.lang, pal),
-                    2 => other_tabs::show_history(ui, &self.rows, &mut self.hist_cleared, pal),
-                    3 => other_tabs::show_startup(ui, &self.startup, &mut self.startup_sel, &mut self.icons, self.bios_secs, self.lang, pal),
-                    4 => other_tabs::show_users(ui, &self.rows, cpu_pct, pal),
-                    5 => other_tabs::show_details(ui, &self.rows, &mut self.selected, &mut self.icons, pal),
-                    _ => other_tabs::show_services(ui, &self.services, pal),
+                    6 => match crate::windows::services() {
+                        Ok(s) => self.services = s,
+                        Err(e) => self.error = e.to_string(),
+                    },
+                    3 => self.startup = crate::windows::startup(),
+                    _ => {}
                 }
-            });
-
-        if self.settings_open {
-            let prev = (self.rate, self.dark, self.lang);
-            settings::show(ctx, &mut self.settings_open, &mut self.rate, &mut self.dark, &mut self.lang, pal);
-            if (self.rate, self.dark, self.lang) != prev {
-                settings::save(self.rate, self.dark, self.lang);
+                self.inventory = Instant::now();
+            }
+            if self.first || elapsed >= 0.2 {
+                if self.first || self.tab == 1 && self.perf == 0 {
+                    self.sys.refresh_cpu_all()
+                } else {
+                    self.sys.refresh_cpu_usage()
+                }
+                self.sys.refresh_memory();
+                let dt = if self.first { 0. } else { elapsed };
+                self.rows = model::read(&mut self.sys, &self.users, dt);
+                model::sort(&mut self.rows, self.sort, self.desc);
+                if self.force {
+                    self.net.refresh_list();
+                }
+                self.net.refresh();
+                let net = if dt > 0. {
+                    self.net
+                        .values()
+                        .map(|n| n.received() + n.transmitted())
+                        .sum::<u64>() as f32
+                        / dt
+                } else {
+                    0.
+                };
+                self.cores.resize_with(self.sys.cpus().len(), || {
+                    std::collections::VecDeque::with_capacity(60)
+                });
+                for (samples, cpu) in self.cores.iter_mut().zip(self.sys.cpus()) {
+                    if samples.len() == 60 {
+                        samples.pop_front();
+                    }
+                    samples.push_back(cpu.cpu_usage().clamp(0., 100.));
+                }
+                let cpu = self.sys.global_cpu_usage();
+                #[cfg(windows)]
+                let cpu = crate::windows::times()
+                    .and_then(|now| {
+                        self.times
+                            .replace(now)
+                            .and_then(|old| model::busy_percent(old, now))
+                    })
+                    .unwrap_or(cpu);
+                self.hist.push(
+                    &self.rows,
+                    dt,
+                    cpu.clamp(0., 100.),
+                    self.sys.used_memory() as f32 * 100. / self.sys.total_memory().max(1) as f32,
+                    net,
+                );
+                if self.selected.is_some() && self.current().is_none() {
+                    self.selected = None
+                }
+                self.first = false;
+                self.last = Instant::now();
+            }
+            self.force = false;
+        }
+        if interval.is_finite() {
+            ctx.request_repaint_after(Duration::from_secs_f32(
+                (interval - self.last.elapsed().as_secs_f32()).max(0.02),
+            ))
+        }
+    }
+    fn header(&mut self, ui: &mut Ui, p: Palette) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            if ui.add_sized([43., 32.], Button::new(glyph('☰'))).clicked() {
+                self.expanded = !self.expanded
+            }
+            let w = ui.available_width();
+            let (title, _) =
+                ui.allocate_exact_size(vec2((w * 0.27).clamp(170., 320.), 30.), Sense::hover());
+            fonts::row(
+                ui.painter(),
+                title,
+                '\u{e922}',
+                self.tr("Диспетчер задач WiRusto", "WiRusto Task Manager"),
+                p.text,
+            );
+            if matches!(self.tab, 0 | 2 | 3 | 4 | 5 | 6) {
+                let width = (w * 0.36).min(414.);
+                Frame::none()
+                    .fill(p.bg)
+                    .rounding(5.)
+                    .stroke(Stroke::new(1_f32, p.border))
+                    .inner_margin(Margin::symmetric(8., 4.))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 16.);
+                        ui.label(glyph('\u{e721}').color(p.dim));
+                        let hint = if matches!(self.tab, 0 | 5) {
+                            self.tr("Поиск по имени или ИД процесса", "Search by name or PID")
+                        } else {
+                            self.tr("Поиск", "Search")
+                        };
+                        let r = ui.add(
+                            TextEdit::singleline(&mut self.search)
+                                .id(Id::new("task-search"))
+                                .frame(false)
+                                .hint_text(hint)
+                                .desired_width(width - 70.),
+                        );
+                        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+                            r.request_focus()
+                        }
+                        if r.changed() {
+                            self.selected = None;
+                            self.service = None
+                        }
+                        if !self.search.is_empty()
+                            && (ui.small_button("×").clicked()
+                                || r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)))
+                        {
+                            self.search.clear()
+                        }
+                    });
+            }
+            crate::caption::controls(ui, p.rail, p.hover, p.text);
+        });
+    }
+    fn nav(&mut self, ui: &mut Ui, p: Palette, wide: bool) {
+        for (i, (icon, _, _)) in PAGES.iter().enumerate() {
+            if i == 7 {
+                ui.add_space((ui.available_height() - 41.).max(0.))
+            }
+            let (r, res) = ui.allocate_exact_size(vec2(ui.available_width(), 37.), Sense::click());
+            if i == self.tab || res.hovered() {
+                ui.painter()
+                    .rect_filled(r, 5., if i == self.tab { p.selected } else { p.hover });
+            }
+            if i == self.tab {
+                ui.painter().rect_filled(
+                    Rect::from_center_size(r.left_center() + vec2(1.5, 0.), vec2(3., 17.)),
+                    2.,
+                    p.accent,
+                );
+            }
+            let title = self.title(i);
+            fonts::row(
+                ui.painter(),
+                r.shrink2(vec2(10., 0.)),
+                *icon,
+                if wide { title } else { "" },
+                p.text,
+            );
+            if res.clicked() {
+                self.change(i)
+            }
+            if !wide {
+                res.on_hover_text(title);
             }
         }
-        if self.run_open {
-            let mut keep = true;
-            let mut close = false;
-            egui::Window::new(self.lang.t("Создание задачи", "Create new task"))
-                .open(&mut keep)
+    }
+    fn actions(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.set_height(36.);
+            ui.label(RichText::new(self.title(self.tab)).size(16.).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button(glyph('\u{e92b}'), |ui| {
+                    if ui
+                        .button(label(self.tr(
+                            "\u{e900}  Оформление WiRusto",
+                            "\u{e900}  WiRusto appearance",
+                        )))
+                        .clicked()
+                    {
+                        self.appearance_open = true;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button(label(
+                            self.tr("\u{e72c}   Обновить     F5", "\u{e72c}   Refresh     F5"),
+                        ))
+                        .clicked()
+                    {
+                        self.force = true;
+                        ui.close_menu()
+                    }
+                    if ui
+                        .button(label(
+                            self.tr("\u{e900}   Параметры", "\u{e900}   Settings"),
+                        ))
+                        .clicked()
+                    {
+                        self.change(7);
+                        ui.close_menu()
+                    }
+                });
+                if matches!(self.tab, 0 | 5) {
+                    let end = self.tr("\u{e916}  Завершить задачу", "\u{e916}  End task");
+                    if ui
+                        .add_enabled(self.current().is_some(), Button::new(label(end)))
+                        .clicked()
+                    {
+                        self.end()
+                    }
+                    ui.separator();
+                }
+                if self.tab == 2 {
+                    if ui
+                        .button(label(self.tr(
+                            "\u{e74d}  Удалить журнал",
+                            "\u{e74d}  Delete usage history",
+                        )))
+                        .clicked()
+                    {
+                        self.hist.usage.clear()
+                    }
+                } else if self.tab == 1 && self.rate == Rate::Paused {
+                    if ui
+                        .button(self.tr("Возобновить обновление", "Resume updates"))
+                        .clicked()
+                    {
+                        self.rate = Rate::Medium;
+                        settings::save(self.rate, self.dark, self.lang);
+                        self.force = true;
+                    }
+                } else if self.tab == 3 {
+                    #[cfg(windows)]
+                    if ui
+                        .button(label(self.tr(
+                            "\u{e900}  Параметры Windows",
+                            "\u{e900}  Startup settings",
+                        )))
+                        .clicked()
+                    {
+                        self.report(crate::windows::run("ms-settings:startupapps"))
+                    }
+                } else if self.tab == 6 {
+                    #[cfg(windows)]
+                    if ui
+                        .button(label(
+                            self.tr("\u{e90e}  Открыть службы", "\u{e90e}  Open Services"),
+                        ))
+                        .clicked()
+                    {
+                        self.report(crate::windows::run("services.msc"))
+                    }
+                } else if self.tab != 7
+                    && ui
+                        .button(label(self.tr(
+                            "\u{e901}  Запустить новую задачу",
+                            "\u{e901}  Run new task",
+                        )))
+                        .clicked()
+                {
+                    self.run = Some(String::new())
+                }
+            });
+        });
+    }
+    fn dialogs(&mut self, ctx: &Context) {
+        let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+        if let Some((pid, start, name)) = self.confirm.clone() {
+            Window::new(self.tr("Завершить задачу?", "End task?"))
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .resizable(false)
                 .collapsible(false)
-                .fixed_size(Vec2::new(320.0, 96.0))
-                .frame(Frame::window(&ctx.style()).fill(pal.bg).stroke(Stroke::new(1.0, pal.border)).rounding(0.0).inner_margin(Margin::same(12.0)))
                 .show(ctx, |ui| {
-                    ui.label(self.lang.t("Открыть:", "Open:"));
-                    ui.add(egui::TextEdit::singleline(&mut self.run_cmd).desired_width(f32::INFINITY));
-                    ui.add_space(6.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(self.lang.t("Отмена", "Cancel")).clicked() {
-                            close = true;
+                    ui.label(format!("{name}  ·  PID {pid}"));
+                    ui.label(self.tr(
+                        "Несохранённые данные могут быть потеряны.",
+                        "Unsaved data may be lost.",
+                    ));
+                    ui.horizontal(|ui| {
+                        if esc || ui.button(self.tr("Отмена", "Cancel")).clicked() {
+                            self.confirm = None
                         }
-                        if ui.button("OK").clicked() {
-                            let cmd = self.run_cmd.trim().to_owned();
-                            if !cmd.is_empty() {
-                                let _ = std::process::Command::new("cmd").args(["/C", "start", "", &cmd]).spawn();
+                        if ui.button(self.tr("Завершить", "End task")).clicked() {
+                            self.sys
+                                .refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+                            if !self
+                                .sys
+                                .process(pid)
+                                .is_some_and(|p| p.start_time() == start && p.kill())
+                            {
+                                self.error = self
+                                    .tr(
+                                        "Процесс сменился или недоступен",
+                                        "Process changed or access denied",
+                                    )
+                                    .into()
                             }
-                            self.run_cmd.clear();
-                            close = true;
+                            self.confirm = None;
+                            self.force = true;
                         }
                     });
                 });
-            if !keep || close {
-                self.run_open = false;
+        }
+        if let Some(mut value) = self.run.take() {
+            let mut open = !esc;
+            Window::new(self.tr("Создание задачи", "Create new task"))
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(self.tr("Открыть", "Open"));
+                    let field = ui.add(TextEdit::singleline(&mut value).desired_width(345.));
+                    field.request_focus();
+                    ui.horizontal(|ui| {
+                        if ui.button(self.tr("Отмена", "Cancel")).clicked() {
+                            open = false
+                        }
+                        if ui
+                            .add_enabled(!value.trim().is_empty(), Button::new("OK"))
+                            .clicked()
+                            || (!value.trim().is_empty()
+                                && ctx.input(|i| i.key_pressed(Key::Enter)))
+                        {
+                            #[cfg(windows)]
+                            let result = crate::windows::run(&value);
+                            #[cfg(not(windows))]
+                            let result = std::process::Command::new(value.trim()).spawn().map(drop);
+                            self.report(result);
+                            open = false;
+                        }
+                    });
+                });
+            if open {
+                self.run = Some(value)
             }
         }
-        props_dialog::show(ctx, &mut self.props_dlg, self.lang, pal);
+    }
+}
+impl eframe::App for TaskManager {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
+    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let mut p = Palette::get(self.dark);
+        p.accent = self.appearance.accent();
+        if ctx.style().visuals.widgets.inactive.weak_bg_fill != Color32::TRANSPARENT
+            || ctx.style().visuals.panel_fill != p.bg
+            || ctx.style().visuals.dark_mode != p.dark
+        {
+            p.apply(ctx)
+        }
+        self.appearance.apply(ctx);
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Comma)) {
+            self.appearance_open = !self.appearance_open;
+        }
+
+        let surface = self.appearance;
+        let modal = self.run.is_some() || self.confirm.is_some();
+        if !modal {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Tab)) {
+                self.change((self.tab + 1) % 7);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab)) {
+                self.change((self.tab + 6) % 7);
+            }
+            if ctx.input(|i| i.key_pressed(Key::F5)) {
+                self.force = true
+            }
+            if !ctx.wants_keyboard_input()
+                && ctx.input(|i| i.key_pressed(Key::Delete))
+                && matches!(self.tab, 0 | 5)
+            {
+                self.end()
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::N)) {
+                self.run = Some(String::new())
+            }
+        }
+        self.refresh(ctx);
+        let wide = self.expanded && ctx.screen_rect().width() >= 860.;
+        TopBottomPanel::top("title")
+            .frame(
+                Frame::none()
+                    .fill(surface.surface(p.rail))
+                    .inner_margin(Margin::symmetric(4., 5.)),
+            )
+            .show(ctx, |ui| {
+                if modal {
+                    ui.disable()
+                }
+                self.header(ui, p)
+            });
+        SidePanel::left("sections")
+            .exact_width(if wide { 222. } else { 50. })
+            .resizable(false)
+            .frame(Frame::none().fill(surface.surface(p.rail)).inner_margin(5.))
+            .show(ctx, |ui| {
+                if modal {
+                    ui.disable()
+                }
+                self.nav(ui, p, wide)
+            });
+        CentralPanel::default()
+            .frame(
+                Frame::none()
+                    .rounding(Rounding {
+                        nw: 9.,
+                        ..Default::default()
+                    })
+                    .fill(surface.surface(p.bg))
+                    .inner_margin(Margin::symmetric(13., 5.)),
+            )
+            .show(ctx, |ui| {
+                if modal {
+                    ui.disable()
+                }
+                self.actions(ui);
+                ui.separator();
+                if !self.error.is_empty() {
+                    ui.horizontal(|ui| {
+                        if ui.small_button("×").clicked() {
+                            self.error.clear()
+                        }
+                        ui.colored_label(Color32::LIGHT_RED, &self.error);
+                    });
+                }
+                ui.push_id(self.tab, |ui| match self.tab {
+                    0 | 5 => self.processes(ui, p),
+                    1 => self.performance(ui, p),
+                    7 => self.settings(ui, p),
+                    _ => self.other(ui, p),
+                });
+            });
+        self.dialogs(ctx);
+        if self.appearance_open {
+            self.appearance
+                .dialog(ctx, "taskmgr", &mut self.appearance_open);
+        }
+        crate::caption::resize(ctx);
     }
 }

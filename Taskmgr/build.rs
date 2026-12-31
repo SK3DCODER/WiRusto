@@ -3,13 +3,22 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/taskmgr.ico");
-    println!("cargo:rerun-if-changed=assets/taskmgr.rc");
     println!("cargo:rerun-if-changed=assets/taskmgr.manifest");
+    println!("cargo:rerun-if-changed=assets/taskmgr.rc");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let res_path = out_dir.join("taskmgr.res");
 
-    if let Some(rc) = find_rc() {
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-gnu") {
+        let obj = out_dir.join("taskmgr.o");
+        let status = Command::new("x86_64-w64-mingw32-windres")
+            .args(["-Iassets", "assets/taskmgr.rc", "-O", "coff", "-o"])
+            .arg(&obj)
+            .status();
+        if matches!(status,Ok(s) if s.success()) {
+            println!("cargo:rustc-link-arg-bins={}", obj.display());
+        }
+    } else if let Some(rc) = find_rc() {
         let status = Command::new(rc)
             .args(["/nologo", "/fo"])
             .arg(&res_path)

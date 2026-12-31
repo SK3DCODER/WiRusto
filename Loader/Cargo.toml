@@ -1,0 +1,30 @@
+[package]
+name = "wirusto-setup"
+version = "0.2.4"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow"] }
+flate2 = "1"
+
+[build-dependencies]
+flate2 = "1"
+
+[target.'cfg(windows)'.dependencies]
+sha2 = "0.10"
+dirs = "6"
+windows = {version="0.57", features=["Win32_System_Com","Win32_UI_Shell","Win32_Storage_FileSystem","Win32_System_SystemInformation"]}
+
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["glow","default_fonts","x11"] }
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[[bin]]
+name="wirusto-desktop"
+path="src/desktop.rs"

@@ -1,4 +1,6 @@
-use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use eframe::egui::{self, TextureHandle};
+#[cfg(windows)]
+use eframe::egui::{ColorImage, TextureOptions};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -39,6 +41,9 @@ struct BitmapInfoHeader {
 }
 
 #[cfg(target_os = "windows")]
+#[link(name = "shell32")]
+#[link(name = "user32")]
+#[link(name = "gdi32")]
 extern "system" {
     fn SHGetFileInfoW(
         psz_path: *const u16,
@@ -69,7 +74,9 @@ pub struct IconCache {
 
 impl IconCache {
     pub fn new() -> Self {
-        Self { map: HashMap::new() }
+        Self {
+            map: HashMap::new(),
+        }
     }
 
     pub fn get(&mut self, ctx: &egui::Context, path: &Path, is_dir: bool) -> Option<TextureHandle> {
@@ -89,6 +96,9 @@ impl IconCache {
         if let Some(v) = self.map.get(&key) {
             return v.clone();
         }
+        if self.map.len() >= 256 {
+            self.map.clear();
+        }
         let tex = extract(ctx, path, is_dir);
         self.map.insert(key, tex.clone());
         tex
@@ -98,12 +108,12 @@ impl IconCache {
 #[cfg(target_os = "windows")]
 fn extract(ctx: &egui::Context, path: &Path, is_dir: bool) -> Option<TextureHandle> {
     const SHGFI_ICON: u32 = 0x100;
-    const SHGFI_SMALLICON: u32 = 0x1;
+    const SHGFI_LARGEICON: u32 = 0;
     const SHGFI_USEFILEATTRIBUTES: u32 = 0x10;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
-    let mut flags = SHGFI_ICON | SHGFI_SMALLICON;
+    let mut flags = SHGFI_ICON | SHGFI_LARGEICON;
     let attr = if is_dir {
         flags |= SHGFI_USEFILEATTRIBUTES;
         FILE_ATTRIBUTE_DIRECTORY
@@ -139,8 +149,8 @@ fn extract(ctx: &egui::Context, path: &Path, is_dir: bool) -> Option<TextureHand
             DestroyIcon(sfi.h_icon);
             return None;
         }
-        let w = 16usize;
-        let h = 16usize;
+        let w = 32usize;
+        let h = 32usize;
         let mut buf = vec![0u8; w * h * 4];
         let mut bmi = BitmapInfoHeader {
             bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -157,7 +167,15 @@ fn extract(ctx: &egui::Context, path: &Path, is_dir: bool) -> Option<TextureHand
         };
         let hdc = GetDC(0);
         let ok = if ii.hbm_color != 0 {
-            GetDIBits(hdc, ii.hbm_color, 0, h as u32, buf.as_mut_ptr(), &mut bmi, 0) != 0
+            GetDIBits(
+                hdc,
+                ii.hbm_color,
+                0,
+                h as u32,
+                buf.as_mut_ptr(),
+                &mut bmi,
+                0,
+            ) != 0
         } else {
             false
         };
@@ -179,7 +197,7 @@ fn extract(ctx: &egui::Context, path: &Path, is_dir: bool) -> Option<TextureHand
         Some(ctx.load_texture(
             format!("ic_{}", path.to_string_lossy()),
             img,
-            TextureOptions::NEAREST,
+            TextureOptions::LINEAR,
         ))
     }
 }
